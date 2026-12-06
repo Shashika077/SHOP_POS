@@ -1,0 +1,20 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: cools_spot_db
+    environment:
+      POSTGRES_USER: cools
+      POSTGRES_PASSWORD: cools
+      POSTGRES_DB: cools_spot
+    ports:
+      - "5433:5432"
+    volumes:
+      - cools_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cools -d cools_spot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  cools_pgdata:

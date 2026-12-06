@@ -1,0 +1,88 @@
+{% extends 'base.html' %}
+{% from '_icons.html' import icon, product_icon %}
+{% block title %}Stock — Cools Spot{% endblock %}
+{% block content %}
+  <div class="page-head">
+    <div>
+      <p class="eyebrow" data-si="තොග කළමනාකරණය" data-en="STOCK CONTROL">STOCK CONTROL</p>
+      <h1 data-si="තොගය" data-en="Stock levels">Stock levels</h1>
+      <p class="muted" data-si="තොගය එකතු කරන්න හෝ සකසන්න. බිල් කිරීම POS එකේ පමණි." data-en="Add or set stock here. Billing stays on the POS.">Add or set stock here. Billing stays on the POS.</p>
+    </div>
+    <a class="btn-primary" href="{{ url_for('catalog_page') }}">{{ icon('box',18) }} <span data-si="භාණ්ඩ කළමනාකරණය" data-en="Manage items">Manage items</span></a>
+  </div>
+
+  {% if flash_ok %}<div class="notice ok" data-si="තොගය යාවත්කාලීනයි" data-en="Stock updated">Stock updated</div>{% endif %}
+  {% if flash_err %}<div class="notice err" data-si="යාවත්කාලීනය අසාර්ථකයි" data-en="Update failed">Update failed ({{ flash_err }})</div>{% endif %}
+
+  {% if expired %}
+  <div class="notice err">
+    <strong data-si="කල් ඉකුත්" data-en="Expired">Expired</strong>:
+    {% for b in expired %}{{ b.name_en }} ({{ b.qty_remaining }}){% if not loop.last %}, {% endif %}{% endfor %}
+  </div>
+  {% endif %}
+  {% if expiring %}
+  <div class="notice ok">
+    <strong data-si="ළඟදී කල් ඉකුත්" data-en="Expiring soon">Expiring soon</strong>:
+    {% for b in expiring %}{{ b.name_en }} ({{ b.expiry_date }}){% if not loop.last %}, {% endif %}{% endfor %}
+  </div>
+  {% endif %}
+
+  <section class="panel">
+    <div class="table-scroll" tabindex="0">
+      <table>
+        <thead>
+          <tr>
+            <th data-si="අයිකනය" data-en="Icon">Icon</th>
+            <th data-si="නම" data-en="Name">Name</th>
+            <th data-si="වර්ගය" data-en="Category">Category</th>
+            <th data-si="දැන්" data-en="Now">Now</th>
+            <th data-si="එකතු කරන්න" data-en="Add">Add</th>
+            <th data-si="සකසන්න" data-en="Set">Set</th>
+            <th data-si="නාස්තිය" data-en="Waste">Waste</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for r in rows %}
+          <tr {% if r.reorder_level is defined and r.quantity <= r.reorder_level %}style="background:#fff4e8"{% endif %}>
+            <td class="icon-cell">{{ product_icon(r.image_key, 26) }}</td>
+            <td>
+              <strong data-si="{{ r.name_si }}" data-en="{{ r.name_en }}">{{ r.name_si }}</strong>
+              <div class="hint">{{ r.name_en }}</div>
+            </td>
+            <td>{{ r.category }}</td>
+            <td><strong>{{ r.quantity }}</strong> {{ r.stock_unit }}</td>
+            <td>
+              <form class="inline-form" method="post" action="{{ url_for('stock_add', product_id=r.id) }}">
+                <input name="qty" type="number" min="1" placeholder="+ qty" required/>
+                <button type="submit" data-si="එකතු" data-en="Add">Add</button>
+              </form>
+            </td>
+            <td>
+              <form class="inline-form" method="post" action="{{ url_for('stock_set', product_id=r.id) }}">
+                <input name="qty" type="number" min="0" value="{{ r.quantity }}" required/>
+                <button type="submit" class="ghost-btn" data-si="සකසන්න" data-en="Set">Set</button>
+              </form>
+            </td>
+            <td>
+              <form class="inline-form" method="post" action="{{ url_for('stock_waste', product_id=r.id) }}">
+                <input name="qty" type="number" min="1" placeholder="qty" required/>
+                <select name="reason">
+                  <option value="damaged">Damaged</option>
+                  <option value="expired">Expired</option>
+                  <option value="dropped">Dropped</option>
+                  <option value="extra_usage">Extra usage</option>
+                  <option value="internal">Internal</option>
+                  <option value="correction">Correction</option>
+                </select>
+                <button type="submit" class="ghost-btn" data-si="නාස්ති" data-en="Waste">Waste</button>
+              </form>
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="7" class="empty-cell" data-si="තොග අයිතම නැත — පළමුව භාණ්ඩ එකතු කරන්න." data-en="No stock rows yet — add items first.">No stock rows yet — add items first.</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+{% endblock %}

@@ -1,0 +1,98 @@
+{% extends 'base.html' %}
+{% from '_icons.html' import icon %}
+{% block title %}Shop Calendar — Cools Spot{% endblock %}
+{% block content %}
+  <div class="page-head">
+    <div>
+      <p class="eyebrow" data-si="විවෘත දින · සටහන් · මතක්" data-en="OPEN DAYS · NOTES · REMINDERS">OPEN DAYS · NOTES · REMINDERS</p>
+      <h1 data-si="වෙළඳසැල් දින දර්ශනය" data-en="Shop Calendar">Shop Calendar</h1>
+      <p class="muted" data-si="සාමාන්‍ය පැය, විශේෂ දින, සටහන් සහ මතක් කිරීම්." data-en="Regular hours, special days, notes, and reminders.">Regular hours, special days, notes, and reminders.</p>
+    </div>
+    <a class="date-badge" href="{{ url_for('calendar_page', year=year, month=month, date=today, shopId=shop_id) }}">{{ icon('calendar',18) }}<span data-si="අද" data-en="Today">Today</span></a>
+  </div>
+
+  <div class="forecast-layout">
+    <section class="panel">
+      <div class="section-head">
+        <div>
+          <h2>{{ year }}-{{ '%02d'|format(month) }}</h2>
+          <p class="hint" data-si="මාස දසුන" data-en="Month view">Month view</p>
+        </div>
+        <div class="lang-bar">
+          <a href="{{ url_for('calendar_page', year=prev_year, month=prev_month, shopId=shop_id) }}">‹</a>
+          <a href="{{ url_for('calendar_page', year=next_year, month=next_month, shopId=shop_id) }}">›</a>
+        </div>
+      </div>
+      <div class="cal-grid">
+        {% for label in ['M','T','W','T','F','S','S'] %}
+          <div class="cal-dow">{{ label }}</div>
+        {% endfor %}
+        {% for cell in cells %}
+          {% if cell is none %}
+            <div class="cal-cell empty"></div>
+          {% else %}
+            <a class="cal-cell {{ cell.status }}{% if cell.selected %} selected{% endif %}{% if cell.is_today %} today{% endif %}"
+               href="{{ url_for('calendar_page', year=year, month=month, date=cell.date, shopId=shop_id) }}">
+              <strong>{{ cell.day }}</strong>
+              <span class="cal-tag" data-si="{{ 'වසා ඇත' if cell.status == 'closed' else 'විවෘතයි' }}" data-en="{{ 'Closed' if cell.status == 'closed' else 'Open' }}">{{ 'Closed' if cell.status == 'closed' else 'Open' }}</span>
+            </a>
+          {% endif %}
+        {% endfor %}
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-head">
+        <div>
+          <h2>{{ day_detail.date }}</h2>
+          <p class="hint">
+            <span class="chip">{{ day_detail.label }}</span>
+          </p>
+        </div>
+      </div>
+      {% if day_detail.notes %}
+        <h3 data-si="සටහන්" data-en="Notes">Notes</h3>
+        <ul class="cal-list">
+          {% for n in day_detail.notes %}
+            <li><strong>{{ n.body }}</strong><br/><span class="hint">{{ n.visibility }}</span></li>
+          {% endfor %}
+        </ul>
+      {% else %}
+        <p class="muted" data-si="මෙම දිනට සටහන් නැත." data-en="No notes for this day.">No notes for this day.</p>
+      {% endif %}
+      {% if day_detail.reminders %}
+        <h3 data-si="මතක් කිරීම්" data-en="Reminders">Reminders</h3>
+        <ul class="cal-list">
+          {% for r in day_detail.reminders %}
+            <li>
+              <strong>{{ r.title }}</strong>
+              <span class="hint">{{ r.due_time }} · {{ r.repeat_rule }}{% if r.done %} · Done{% endif %}</span>
+            </li>
+          {% endfor %}
+        </ul>
+      {% endif %}
+      <p class="demo-hint" data-si="දින වෙනස්කම් POS මගින් සමමුහුර්ත වේ." data-en="Calendar changes sync from the POS counter.">Calendar changes sync from the POS counter.</p>
+    </section>
+  </div>
+
+  <section class="panel">
+    <div class="section-head">
+      <div>
+        <h2 data-si="ඉදිරියට" data-en="Upcoming">Upcoming</h2>
+        <p class="hint" data-si="ඊළඟ දින 10" data-en="Next 10 days">Next 10 days</p>
+      </div>
+    </div>
+    <ul class="cal-list">
+      {% for d in upcoming %}
+        <li>
+          <a href="{{ url_for('calendar_page', year=year, month=month, date=d.date, shopId=shop_id) }}">
+            <strong>{{ d.date }}</strong>
+            — <span data-si="{{ 'වසා ඇත' if d.status == 'closed' else 'විවෘතයි' }}" data-en="{{ d.label }}">{{ d.label }}</span>
+            {% if d.notes %} · <span data-si="සටහන" data-en="Note">Note</span>{% endif %}
+            {% if d.reminders %} · <span data-si="මතක්" data-en="Reminder">Reminder</span>{% endif %}
+          </a>
+        </li>
+      {% endfor %}
+    </ul>
+  </section>
+{% endblock %}

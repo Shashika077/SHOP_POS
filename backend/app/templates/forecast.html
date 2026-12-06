@@ -1,0 +1,68 @@
+{% extends 'base.html' %}
+{% from '_icons.html' import icon %}
+{% block title %}Demand forecast — Cools Spot{% endblock %}
+{% block content %}
+  <div class="page-head"><div><p class="eyebrow" data-si="හෙට දවස සැලසුම් කරන්න" data-en="PLAN AHEAD">PLAN AHEAD</p><h1 data-si="ඉල්ලුම් අනාවැකිය" data-en="Demand forecast">Demand forecast</h1><p class="muted" data-si="මාළු බනිස් — සැබෑ වෙළඳ දින මත පදනම්ව." data-en="Fish buns — based on real trading days.">Fish buns — based on real trading days.</p></div><span class="date-badge">{{ icon('calendar',18) }}{{ result.target_date }}</span></div>
+
+  {% if label.startswith('SYNTHETIC') %}
+  <div class="notice">{{ icon('info',22) }}<div><strong>{{ label }}</strong><p data-si="මෙම අනාවැකිය සැබෑ වෙළඳසැල් කාර්යසාධනය නොපෙන්වයි." data-en="This forecast uses synthetic history, not real shop performance.">This forecast uses synthetic history, not real shop performance.</p></div></div>
+  {% endif %}
+
+  {% if skipped_closed %}
+  <div class="notice">{{ icon('info',22) }}<div><strong data-si="හෙට වෙළඳසැල වසා ඇත" data-en="Shop closed tomorrow">Shop closed tomorrow</strong><p data-si="ඊළඟ විවෘත දිනය සඳහා අනාවැකිය: {{ result.target_date }}" data-en="Forecasting the next open day: {{ result.target_date }}">Forecasting the next open day: {{ result.target_date }}</p></div></div>
+  {% endif %}
+
+  <section class="panel">
+    <div class="section-head"><div>
+      <h2 data-si="අදියර" data-en="Stage">Stage</h2>
+      <p class="hint">
+        {% if result.stage == 'weekday_ready' %}
+          <span data-si="සතියේ දින ඇස්තමේන්තුව ලබාගත හැක" data-en="Weekday estimate available">Weekday estimate available</span>
+        {% elif result.stage == 'checking_accuracy' %}
+          <span data-si="පුරෝකථන නිරවද්‍යතාව පරීක්ෂා කරමින්" data-en="Checking prediction accuracy">Checking prediction accuracy</span>
+        {% elif result.stage == 'recommended' %}
+          <span data-si="නිර්දේශිත ක්‍රමය" data-en="Recommended method">Recommended method</span>
+        {% else %}
+          <span data-si="විකුණුම් එකතු කරමින්" data-en="Collecting sales">Collecting sales</span>
+        {% endif %}
+      </p>
+    </div></div>
+    <div class="grid model-grid">
+      <div class="model-card"><span class="hint" data-si="සැබෑ වෙළඳ දින" data-en="Real trading days">Real trading days</span><strong>{{ result.trading_days }}</strong></div>
+      <div class="model-card"><span class="hint" data-si="අවසන් වාර්තාව" data-en="Latest record">Latest record</span><strong>{{ result.latest_record_date or '—' }}</strong></div>
+      <div class="model-card"><span class="hint" data-si="සමාන දින" data-en="Comparable days">Comparable days</span><strong>{{ result.comparable_weekdays }}</strong></div>
+      <div class="model-card"><span class="hint" data-si="පරීක්ෂා කළ දින" data-en="Days checked">Days checked</span><strong>{{ result.comparison_days }}</strong></div>
+    </div>
+    <p class="basis">{{ result.next_action_si }}</p>
+    <p class="muted">{{ result.next_action_en }}</p>
+  </section>
+
+  <div class="forecast-layout">
+    <section class="order-card">
+      <span class="order-icon">{{ icon('box',32) }}</span>
+      <p class="eyebrow" data-si="යෝජිත ඇණවුම" data-en="SUGGESTED ORDER">SUGGESTED ORDER</p>
+      <h2>{% if result.order_suggestion is not none %}{{ result.order_suggestion }}{% else %}—{% endif %} <span data-si="බනිස්" data-en="buns">buns</span></h2>
+      {% if result.carryover_missing %}
+        <p data-si="ඉතිරි බනිස් ගණන ඇතුල් කරන්න" data-en="Enter leftover buns before ordering">Enter leftover buns before ordering</p>
+      {% else %}
+        <p data-si="අවසන් ඇණවුම ඔබ තෝරන්න" data-en="You choose the final order quantity">You choose the final order quantity</p>
+      {% endif %}
+      <div class="order-date">{{ icon('calendar',18) }}{{ result.target_date }}</div>
+    </section>
+    <section class="panel forecast-detail">
+      <h2 data-si="ඇණවුමේ පදනම" data-en="Behind the suggestion">Behind the suggestion</h2>
+      <div class="forecast-metric"><div><span data-si="ඇස්තමේන්තුගත ඉල්ලුම" data-en="Estimated demand">Estimated demand</span></div><strong>{{ result.predicted_units if result.predicted_units is not none else '—' }}</strong></div>
+      <div class="forecast-metric"><div><span data-si="හෙටට ඉතිරි හොඳ බනිස්" data-en="Buns still good for tomorrow">Buns still good for tomorrow</span></div><strong>{% if carryover_provided %}{{ result.carryover }}{% else %}—{% endif %}</strong></div>
+      <div class="forecast-metric total"><span data-si="යෝජිත ඇණවුම" data-en="Suggested order">Suggested order</span><strong>{{ result.order_suggestion if result.order_suggestion is not none else '—' }}</strong></div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <div class="section-head"><div><h2 data-si="ක්‍රම සංසන්දනය" data-en="Method comparison">Method comparison</h2><p class="hint" data-si="ML සක්‍රිය වන්නේ පසුව සැබෑ දිනවල දී සතියේ දින ඇස්තමේන්තුව පැහැදිලිව ඉක්මවන විට පමණි." data-en="ML is used only when it clearly beats the weekday estimate on later real days.">ML is used only when it clearly beats the weekday estimate on later real days.</p></div></div>
+    <div class="grid model-grid">
+      <div class="model-card"><span class="hint" data-si="සතියේ දින ඇස්තමේන්තුව" data-en="Weekday estimate">Weekday estimate</span><strong>{{ result.baseline_units if result.baseline_units is not none else '—' }}</strong><p class="hint">MAE: {{ '%.2f'|format(result.mae_baseline) if result.mae_baseline is not none else '—' }}</p></div>
+      <div class="model-card"><span class="hint" data-si="ML ඇස්තමේන්තුව" data-en="ML estimate">ML estimate</span><strong>{{ result.model_units if result.model_units is not none else '—' }}</strong><p class="hint">MAE: {{ '%.2f'|format(result.mae_model) if result.mae_model is not none else '—' }}</p></div>
+    </div>
+    <div class="basis"><span class="chip">{{ result.recommended }}</span><p>{{ result.message_en }}</p><p class="muted">{{ result.message_si }}</p></div>
+  </section>
+{% endblock %}

@@ -1,0 +1,117 @@
+{% extends 'base.html' %}
+{% from '_icons.html' import icon, product_icon %}
+{% block title %}Manage catalogue — Cools Spot{% endblock %}
+{% block content %}
+  <div class="page-head">
+    <div>
+      <p class="eyebrow" data-si="හිමිකරු කළමනාකරණය" data-en="OWNER MANAGEMENT">OWNER MANAGEMENT</p>
+      <h1 data-si="භාණ්ඩ සහ රස" data-en="Items & flavours">Items & flavours</h1>
+      <p class="muted" data-si="නව භාණ්ඩ, අයිස් රස සහ මිල — බිල් කිරීම POS එකේ පමණි." data-en="Add items, ice flavours and prices. Billing stays on the POS.">Add items, ice flavours and prices. Billing stays on the POS.</p>
+    </div>
+    {% if tab == 'flavours' %}
+      <a class="btn-primary" href="{{ url_for('catalog_flavour_new') }}">{{ icon('box',18) }} <span data-si="නව රසය" data-en="New flavour">New flavour</span></a>
+    {% else %}
+      <a class="btn-primary" href="{{ url_for('catalog_item_new') }}">{{ icon('box',18) }} <span data-si="නව භාණ්ඩය" data-en="New item">New item</span></a>
+    {% endif %}
+  </div>
+
+  {% if flash_ok %}<div class="notice ok" data-si="සුරකින ලදී" data-en="Saved">Saved</div>{% endif %}
+  {% if flash_err %}<div class="notice err" data-si="සුරැකීම අසාර්ථකයි" data-en="Could not save">Could not save ({{ flash_err }})</div>{% endif %}
+
+  <div class="tabs">
+    <a href="{{ url_for('catalog_page', tab='items') }}" class="{% if tab=='items' or tab=='' %}active{% endif %}">
+      <span data-si="විකුණුම් භාණ්ඩ" data-en="Products">Products</span>
+      <strong>{{ sellable_n }}</strong>
+    </a>
+    <a href="{{ url_for('catalog_page', tab='stock') }}" class="{% if tab=='stock' %}active{% endif %}">
+      <span data-si="තොග අයිතම" data-en="Stock items">Stock items</span>
+      <strong>{{ stock_n }}</strong>
+    </a>
+    <a href="{{ url_for('catalog_page', tab='flavours') }}" class="{% if tab=='flavours' %}active{% endif %}">
+      <span data-si="අයිස් රස" data-en="Ice flavours">Ice flavours</span>
+      <strong>{{ flavour_n }}</strong>
+    </a>
+    <a href="{{ url_for('stock_page') }}">
+      <span data-si="තොග මට්ටම්" data-en="Levels">Levels</span>
+    </a>
+  </div>
+
+  <section class="panel">
+    <div class="table-scroll" tabindex="0">
+      <table>
+        <thead>
+          <tr>
+            <th data-si="අයිකනය" data-en="Icon">Icon</th>
+            <th data-si="නම" data-en="Name">Name</th>
+            {% if tab != 'flavours' %}<th data-si="වර්ගය" data-en="Category">Category</th>{% endif %}
+            <th data-si="තොගය" data-en="Stock">Stock</th>
+            {% if tab == 'flavours' %}<th data-si="ස්කූප් g" data-en="Scoop g">Scoop g</th>{% else %}<th data-si="මිල" data-en="Price">Price</th>{% endif %}
+            <th data-si="තත්ත්වය" data-en="Status">Status</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for r in rows %}
+          <tr>
+            <td class="icon-cell">{{ product_icon(r.image_key, 26) }}</td>
+            <td>
+              <strong data-si="{{ r.name_si or r.name_en }}" data-en="{{ r.name_en }}">{{ r.name_en }}</strong>
+              {% if r.name_si and r.name_si != r.name_en %}
+              <div class="hint" data-si="{{ r.name_en }}" data-en="{{ r.name_si }}">{{ r.name_si }}</div>
+              {% endif %}
+            </td>
+            {% if tab != 'flavours' %}
+            <td>
+              {% set cat_labels = {
+                'ice_cream': ('අයිස්ක්‍රීම්', 'Ice cream'),
+                'juice': ('ජූස්', 'Juice'),
+                'toffee': ('ටොෆි', 'Toffee'),
+                'short_eat': ('කෙටි කෑම', 'Short eat'),
+                'ingredient': ('අමුද්‍රව්‍ය', 'Ingredient')
+              } %}
+              {% set unit_labels = {
+                'piece': ('ඒකක', 'Piece'),
+                'g': ('g', 'g'),
+                'ml': ('ml', 'ml')
+              } %}
+              {% set cat = cat_labels.get(r.category, (r.category, r.category)) %}
+              {% set unit = unit_labels.get(r.stock_unit, (r.stock_unit, r.stock_unit)) %}
+              <span data-si="{{ cat[0] }}" data-en="{{ cat[1] }}">{{ cat[1] }}</span>
+              /
+              <span data-si="{{ unit[0] }}" data-en="{{ unit[1] }}">{{ unit[1] }}</span>
+            </td>
+            {% endif %}
+            <td>{{ r.quantity }}{% if tab == 'flavours' %} g{% elif r.stock_unit %} {{ r.stock_unit }}{% endif %}</td>
+            {% if tab == 'flavours' %}
+              <td>{{ r.scoop_grams }}</td>
+            {% else %}
+              <td>Rs. {{ '%.2f'|format((r.selling_price_cents or 0)/100) }}</td>
+            {% endif %}
+            <td>
+              {% if r.is_active %}<span class="tag cash" data-si="සක්‍රීය" data-en="Active">Active</span>
+              {% else %}<span class="tag" data-si="අක්‍රීය" data-en="Off">Off</span>{% endif %}
+            </td>
+            <td class="actions">
+              {% if tab == 'flavours' %}
+                <a class="text-link" href="{{ url_for('catalog_flavour_edit', product_id=r.id) }}" data-si="සංස්කරණය" data-en="Edit">Edit</a>
+              {% else %}
+                <a class="text-link" href="{{ url_for('catalog_item_edit', product_id=r.id) }}" data-si="සංස්කරණය" data-en="Edit">Edit</a>
+              {% endif %}
+            </td>
+          </tr>
+        {% else %}
+          <tr>
+            <td colspan="7" class="empty-cell">
+              {% if tab == 'flavours' %}
+                <span data-si="රස නැත — නව රසයක් එකතු කරන්න." data-en="No flavours yet — add one.">No flavours yet — add one.</span>
+              {% else %}
+                <span data-si="භාණ්ඩ නැත — නව භාණ්ඩයක් එකතු කරන්න." data-en="No items yet — add one.">No items yet — add one.</span>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+{% endblock %}

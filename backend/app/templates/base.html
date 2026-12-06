@@ -1,0 +1,36 @@
+{% from '_icons.html' import icon %}
+<!doctype html>
+<html lang="si">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="theme-color" content="#202333"/>
+  <title>{% block title %}Cools Spot{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=catalog3"/>
+</head>
+<body>
+  <a class="skip-link" href="#main" data-si="අන්තර්ගතයට යන්න" data-en="Skip to content">Skip to content</a>
+  <aside class="sidebar">
+    <a href="{{ url_for('dashboard') }}" class="brand"><span class="brand-mark">{{ icon('brand', 28) }}</span><span><strong>Cools Spot</strong><small data-si="වෙළඳසැල් කළමනාකරණය" data-en="Shop management">Shop management</small></span></a>
+    <p class="nav-label" data-si="වැඩබිම" data-en="Workspace">Workspace</p>
+    <nav class="main-nav" aria-label="Main navigation">
+      <a href="{{ url_for('dashboard') }}" {% if request.endpoint == 'dashboard' %}class="active" aria-current="page"{% endif %}>{{ icon('home') }}<span data-si="දළ විශ්ලේෂණය" data-en="Overview">Overview</span></a>
+      <a href="{{ url_for('catalog_page') }}" {% if request.endpoint and request.endpoint.startswith('catalog') %}class="active" aria-current="page"{% endif %}>{{ icon('box') }}<span data-si="භාණ්ඩ / රස" data-en="Items / flavours">Items / flavours</span></a>
+      <a href="{{ url_for('stock_page') }}" {% if request.endpoint and request.endpoint.startswith('stock') %}class="active" aria-current="page"{% endif %}>{{ icon('box') }}<span data-si="තොගය" data-en="Stock">Stock</span></a>
+      <a href="{{ url_for('sales_page') }}" {% if request.endpoint == 'sales_page' %}class="active" aria-current="page"{% endif %}>{{ icon('receipt') }}<span data-si="විකුණුම් වාර්තා" data-en="Sales reports">Sales reports</span></a>
+      <a href="{{ url_for('forecast_page') }}" {% if request.endpoint == 'forecast_page' %}class="active" aria-current="page"{% endif %}>{{ icon('chart') }}<span data-si="ඉල්ලුම් අනාවැකි" data-en="Demand forecast">Demand forecast</span></a>
+      <a href="{{ url_for('calendar_page') }}" {% if request.endpoint == 'calendar_page' %}class="active" aria-current="page"{% endif %}>{{ icon('calendar') }}<span data-si="වෙළඳසැල් දින දර්ශනය" data-en="Shop Calendar">Shop Calendar</span></a>
+    </nav>
+    <div class="sidebar-bottom">
+      <a class="export-link" href="{{ url_for('export_sales') }}">{{ icon('download') }}<span data-si="විකුණුම් CSV බාගන්න" data-en="Export sales CSV">Export sales CSV</span></a>
+      <div class="profile"><span class="avatar">{{ icon('user') }}</span><div><strong data-si="හිමිකරු" data-en="Shop owner">Shop owner</strong><small data-si="කළමනාකරණ ගිණුම" data-en="Management account">Management account</small></div><a href="{{ url_for('logout') }}" class="logout" aria-label="Logout" title="Logout">{{ icon('logout', 18) }}</a></div>
+    </div>
+  </aside>
+  <div class="workspace">
+    <header class="topbar"><span class="workspace-label" data-si="හිමිකරු වැඩබිම" data-en="Owner workspace">Owner workspace</span><div class="lang-bar" aria-label="Language"><button type="button" data-lang="si" onclick="setLang('si')">සිංහල</button><button type="button" data-lang="en" onclick="setLang('en')">English</button></div></header>
+    <main id="main" class="main-content">{% block content %}{% endblock %}<footer class="page-footer"><span>Cools Spot</span><span data-si="ඔබේ වෙළඳසැල, එකම තැනක." data-en="Your shop, all in one place.">Your shop, all in one place.</span></footer></main>
+  </div>
+  <script src="{{ url_for('static', filename='i18n.js') }}"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

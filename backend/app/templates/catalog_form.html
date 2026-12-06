@@ -1,0 +1,165 @@
+{% extends 'base.html' %}
+{% from '_icons.html' import icon, product_icon %}
+{% block title %}{{ title_en }} — Cools Spot{% endblock %}
+{% block content %}
+  {% set is_flavour = mode == 'flavour' %}
+  {% set editing = item is not none %}
+  <div class="page-head">
+    <div>
+      <p class="eyebrow" data-si="නාමාවලිය" data-en="CATALOGUE">CATALOGUE</p>
+      <h1 data-si="{{ title_si }}" data-en="{{ title_en }}">{{ title_en }}</h1>
+      <p class="muted" data-si="බිල් කිරීම මෙහි නැත — POS භාවිතා කරන්න." data-en="No billing here — use the POS for sales.">No billing here — use the POS for sales.</p>
+    </div>
+    <a class="text-link" href="{{ url_for('catalog_page', tab='flavours' if is_flavour else 'items') }}" data-si="ආපසු" data-en="Back">Back</a>
+  </div>
+
+  {% if flash_err %}<div class="notice err">{{ flash_err }}</div>{% endif %}
+
+  <section class="panel form-panel form-panel-wide">
+    <form method="post" class="catalog-layout">
+      <div class="catalog-fields">
+        <div class="catalog-names">
+          <label>
+            <span data-si="නම (English)" data-en="Name (English)">Name (English)</span>
+            <input name="name_en" required value="{{ item.name_en if editing else '' }}"/>
+          </label>
+          <label>
+            <span data-si="නම (සිංහල)" data-en="Name (Sinhala)">Name (Sinhala)</span>
+            <input name="name_si" value="{{ item.name_si if editing else '' }}"/>
+          </label>
+        </div>
+
+        {% if not is_flavour %}
+        <div class="catalog-pair">
+          <label>
+            <span data-si="වර්ගය" data-en="Category">Category</span>
+            <select name="category">
+              {% set cats = [
+                ('ice_cream', 'අයිස්ක්‍රීම්', 'Ice cream'),
+                ('juice', 'ජූස්', 'Juice'),
+                ('toffee', 'ටොෆි', 'Toffee'),
+                ('short_eat', 'කෙටි කෑම', 'Short eat'),
+                ('ingredient', 'අමුද්‍රව්‍ය', 'Ingredient')
+              ] %}
+              {% for val, si, en in cats %}
+                <option value="{{ val }}"
+                  data-si="{{ si }}" data-en="{{ en }}"
+                  {% if editing and item.category==val %}selected{% elif not editing and val=='toffee' %}selected{% endif %}>{{ en }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label>
+            <span data-si="තොග ඒකකය" data-en="Stock unit">Stock unit</span>
+            <select name="stock_unit">
+              {% set units = [
+                ('piece', 'ඒකක', 'Piece'),
+                ('g', 'ග්‍රෑම් (g)', 'Grams (g)'),
+                ('ml', 'මිලිලීටර් (ml)', 'Millilitres (ml)')
+              ] %}
+              {% for val, si, en in units %}
+                <option value="{{ val }}"
+                  data-si="{{ si }}" data-en="{{ en }}"
+                  {% if editing and item.stock_unit==val %}selected{% elif not editing and val=='piece' %}selected{% endif %}>{{ en }}</option>
+              {% endfor %}
+            </select>
+          </label>
+        </div>
+        {% endif %}
+
+        <div class="catalog-pair">
+          <label>
+            {% if is_flavour %}
+              <span data-si="ටබ් පිරිවැය Rs (විකල්ප)" data-en="Tub cost Rs (optional)">Tub cost Rs (optional)</span>
+            {% else %}
+              <span data-si="විකුණුම් මිල (Rs)" data-en="Selling price (Rs)">Selling price (Rs)</span>
+            {% endif %}
+            <input name="price_rs" type="number" step="1" min="0"
+                   value="{{ ((item.selling_price_cents or 0)/100)|int if editing else '' }}"/>
+          </label>
+          {% if not editing %}
+          <label>
+            {% if is_flavour %}
+              <span data-si="ආරම්භක ග්‍රෑම්" data-en="Opening grams">Opening grams</span>
+            {% else %}
+              <span data-si="ආරම්භක තොගය" data-en="Opening quantity">Opening quantity</span>
+            {% endif %}
+            <input name="opening_qty" type="number" min="0" value="0"/>
+          </label>
+          {% elif is_flavour %}
+          <label>
+            <span data-si="ස්කූප් එකක ග්‍රෑම්" data-en="Grams per scoop">Grams per scoop</span>
+            <input name="scoop_grams" type="number" min="1" value="{{ item.scoop_grams if editing else 60 }}"/>
+          </label>
+          {% endif %}
+        </div>
+
+        {% if is_flavour and not editing %}
+        <label>
+          <span data-si="ස්කූප් එකක ග්‍රෑම්" data-en="Grams per scoop">Grams per scoop</span>
+          <input name="scoop_grams" type="number" min="1" value="60"/>
+        </label>
+        {% endif %}
+
+        <div class="barcode-field">
+          <label for="barcode-input">
+            <span data-si="බාර්කෝඩ් (විකල්ප)" data-en="Barcode (optional)">Barcode (optional)</span>
+          </label>
+          <div class="barcode-row">
+            <input id="barcode-input" name="barcode" value="{{ item.barcode if editing and item.barcode else '' }}" autocomplete="off"/>
+            <button type="button" class="btn-scan" id="barcode-scan-btn"
+                    data-si="Webcam එකෙන් ස්කෑන් කරන්න" data-en="Scan with webcam">Scan with webcam</button>
+          </div>
+          <p class="muted barcode-hint" data-si="බාර්කෝඩ් හෝ QR කේතය webcam ඉදිරියේ තබන්න" data-en="Hold the barcode or QR in front of the webcam">Hold the barcode or QR in front of the webcam</p>
+        </div>
+
+        {% if editing %}
+        <label class="check-row">
+          <input type="checkbox" name="is_active" {% if item.is_active %}checked{% endif %}/>
+          <span data-si="සක්‍රීයයි" data-en="Active">Active</span>
+        </label>
+        {% else %}
+          <input type="hidden" name="is_active" value="on"/>
+        {% endif %}
+      </div>
+
+      <fieldset class="icon-field catalog-icons">
+        <legend>
+          <span data-si="අයිකනය (අනිවාර්යයි)" data-en="Icon (required)">Icon (required)</span>
+        </legend>
+        <p class="hint" data-si="ලැයිස්තුවේ පෙන්වීමට අයිකනයක් තෝරන්න." data-en="Choose an icon — it will appear in the item list.">Choose an icon — it will appear in the item list.</p>
+        <div class="icon-grid">
+          {% set icons = [
+            ('icecream','Ice cream','අයිස්'),('vanilla','Vanilla','වැනිලා'),('chocolate','Chocolate','චොකලට්'),
+            ('strawberry','Strawberry','ස්ට්‍රෝබෙරි'),('mango','Mango','අඹ'),('juice','Juice','යුෂ'),
+            ('toffee','Toffee','ටොෆී'),('bun','Bun','බනිස්'),('snack','Snack','කෙටි කෑම'),('bag','General','සාමාන්‍ය')
+          ] %}
+          {% set current = item.image_key if editing and item.image_key else '' %}
+          {% for key,en,si in icons %}
+            <label class="icon-choice">
+              <input type="radio" name="image_key" value="{{ key }}" required {% if current==key %}checked{% endif %}/>
+              {{ product_icon(key, 22) }}
+              <span data-si="{{ si }}" data-en="{{ en }}">{{ en }}</span>
+            </label>
+          {% endfor %}
+        </div>
+      </fieldset>
+
+      <div class="form-actions catalog-actions">
+        <button type="submit" data-si="සුරකින්න" data-en="Save">Save</button>
+        <a class="btn-ghost" href="{{ url_for('catalog_page', tab='flavours' if is_flavour else 'items') }}" data-si="අවලංගු" data-en="Cancel">Cancel</a>
+      </div>
+    </form>
+
+    <dialog id="barcode-scan-dialog" class="scan-dialog">
+      <div class="scan-dialog-head">
+        <strong data-si="Webcam එකෙන් ස්කෑන් කරන්න" data-en="Scan with webcam">Scan with webcam</strong>
+        <button type="button" class="btn-ghost" id="barcode-scan-close" data-si="වසන්න" data-en="Close">Close</button>
+      </div>
+      <video id="barcode-video" playsinline muted></video>
+      <p id="barcode-scan-status" class="muted">…</p>
+    </dialog>
+  </section>
+{% endblock %}
+{% block scripts %}
+  <script src="{{ url_for('static', filename='barcode_scan.js') }}"></script>
+{% endblock %}
