@@ -46,6 +46,10 @@ systemctl enable --now docker
 sleep 1
 
 echo "==> Cloning / updating repo at $APP_ROOT"
+# Root may manage a repo owned by $APP_USER — mark it safe.
+git config --global --add safe.directory "$APP_ROOT" || true
+sudo -u "$APP_USER" git config --global --add safe.directory "$APP_ROOT" || true
+
 if [[ -d "$APP_ROOT/.git" ]]; then
   sudo -u "$APP_USER" git -C "$APP_ROOT" fetch --all
   sudo -u "$APP_USER" git -C "$APP_ROOT" reset --hard origin/main
