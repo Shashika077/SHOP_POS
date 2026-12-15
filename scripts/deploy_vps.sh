@@ -123,12 +123,41 @@ EOF
 systemctl daemon-reload
 systemctl enable --now cools-spot.service
 
-echo "==> Nginx reverse proxy on port $HTTP_PORT (IP access, no domain)"
+echo "==> Nginx reverse proxy on port $HTTP_PORT + 443 (IP access, no domain)"
+# Self-signed cert so https://IP works (browser will warn; use Advanced → Continue).
+mkdir -p /etc/nginx/ssl
+if [[ ! -f /etc/nginx/ssl/cools-spot.crt ]]; then
+  openssl req -x509 -nodes -newkey rsa:2048 -days 825 \
+    -keyout /etc/nginx/ssl/cools-spot.key \
+    -out /etc/nginx/ssl/cools-spot.crt \
+    -subj "/CN=$PUBLIC_IP" \
+    -addext "subjectAltName=IP:$PUBLIC_IP" 2>/dev/null \
+  || openssl req -x509 -nodes -newkey rsa:2048 -days 825 \
+    -keyout /etc/nginx/ssl/cools-spot.key \
+    -out /etc/nginx/ssl/cools-spot.crt \
+    -subj "/CN=$PUBLIC_IP"
+fi
+
+# Stop other containers that may already own :80/:443
+if command -v docker >/dev/null 2>&1; then
+  docker ps --format '{{.ID}} {{.Ports}}' | while read -r id ports; do
+    if echo "$ports" | grep -Eq '(:80->|:443->)'; then
+      echo "Stopping container $id that binds host 80/443: $ports"
+      docker stop "$id" || true
+    fi
+  done
+fi
+
 cat > /etc/nginx/sites-available/cools-spot <<EOF
 server {
     listen $HTTP_PORT default_server;
     listen [::]:$HTTP_PORT default_server;
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
     server_name _;
+
+    ssl_certificate     /etc/nginx/ssl/cools-spot.crt;
+    ssl_certificate_key /etc/nginx/ssl/cools-spot.key;
 
     client_max_body_size 20m;
 
@@ -145,11 +174,13 @@ EOF
 rm -f /etc/nginx/sites-enabled/default
 ln -sfn /etc/nginx/sites-available/cools-spot /etc/nginx/sites-enabled/cools-spot
 nginx -t
+systemctl enable --now nginx
 systemctl reload nginx
 
 echo "==> Firewall"
 ufw allow OpenSSH || true
 ufw allow "$HTTP_PORT"/tcp || true
+ufw allow 443/tcp || true
 ufw --force enable || true
 
 sleep 2
@@ -160,8 +191,9 @@ cat <<MSG
 ========================================
 Cools Spot dashboard is live
 ========================================
-Open in browser:
+Open in browser (prefer HTTP if HTTPS shows a warning/404):
   http://$PUBLIC_IP/
+  https://$PUBLIC_IP/   (self-signed cert — click Advanced → Continue)
 
 Login:
   user: owner
