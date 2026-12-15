@@ -265,39 +265,52 @@ CREATE TABLE IF NOT EXISTS catalog_scoop (
 
 
 def ensure_schema():
+    """Create tables once. Gunicorn workers take an advisory lock so they do not race."""
     conn = get_conn()
+    lock_key = 87423101
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_lock(%s)", (lock_key,))
+    conn.commit()
     try:
-        with conn.cursor() as cur:
-            cur.execute(SCHEMA_SQL)
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    # Older installs may still have NOT NULL on units_sold.
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "ALTER TABLE daily_product_stats ALTER COLUMN units_sold DROP NOT NULL"
-            )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-    # Additive columns for older catalog_products installs.
-    alters = [
-        "ALTER TABLE catalog_products ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'sellable'",
-        "ALTER TABLE catalog_products ADD COLUMN IF NOT EXISTS base_unit TEXT NOT NULL DEFAULT 'piece'",
-        "ALTER TABLE catalog_products ADD COLUMN IF NOT EXISTS track_stock BOOLEAN NOT NULL DEFAULT TRUE",
-        "ALTER TABLE catalog_products ADD COLUMN IF NOT EXISTS reorder_level INTEGER NOT NULL DEFAULT 10",
-        "UPDATE catalog_products SET kind = CASE WHEN is_sellable = FALSE THEN 'stock' ELSE 'sellable' END WHERE kind IS NULL OR kind = ''",
-        "UPDATE catalog_products SET base_unit = stock_unit WHERE base_unit IS NULL OR base_unit = ''",
-    ]
-    for sql in alters:
         try:
             with conn.cursor() as cur:
-                cur.execute(sql)
+                cur.execute(SCHEMA_SQL)
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            # Another process may have created the same type a moment earlier.
+            msg = str(exc).lower()
+            if "already exists" not in msg and "duplicate" not in msg:
+                raise
+        # Older installs may still have NOT NULL on units_sold.
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "ALTER TABLE daily_product_stats ALTER COLUMN units_sold DROP NOT NULL"
+                )
             conn.commit()
         except Exception:
             conn.rollback()
+        # Additive columns for older catalog_products installs.
+        alters = [
+            "ALTER TABLE catalog_products ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'sellable'",
+            "ALTER TABLE catalog_products ADD COLUMN IF NOT EXISTS base_unit TEXT NOT NULL DEFAULT 'piece'",
+            "ALTER TABLE catalog_products ADD COLUMN IF NOT EXISTS track_stock BOOLEAN NOT NULL DEFAULT TRUE",
+            "ALTER TABLE catalog_products ADD COLUMN IF NOT EXISTS reorder_level INTEGER NOT NULL DEFAULT 10",
+            "UPDATE catalog_products SET kind = CASE WHEN is_sellable = FALSE THEN 'stock' ELSE 'sellable' END WHERE kind IS NULL OR kind = ''",
+            "UPDATE catalog_products SET base_unit = stock_unit WHERE base_unit IS NULL OR base_unit = ''",
+        ]
+        for sql in alters:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+    finally:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+        conn.commit()
 
 
 def apply_events(shop_id, device_id, events):
