@@ -10,9 +10,12 @@ set -euo pipefail
 REPO_URL="${REPO_URL:-https://github.com/Shashika077/SHOP_POS.git}"
 APP_ROOT="${APP_ROOT:-/home/shop/SHOP_POS}"
 APP_USER="${APP_USER:-shop}"
-HTTP_PORT="${HTTP_PORT:-80}"
+# Default 8080 so an existing site on :80/:443 is left alone.
+HTTP_PORT="${HTTP_PORT:-8080}"
 GUNICORN_PORT="${GUNICORN_PORT:-5000}"
 PUBLIC_IP="${PUBLIC_IP:-173.249.50.120}"
+# Set STOP_PORT_CONFLICTS=1 only if you want this script to stop other :80/:443 containers.
+STOP_PORT_CONFLICTS="${STOP_PORT_CONFLICTS:-0}"
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "Run this script as root (sudo -i)."
@@ -123,41 +126,22 @@ EOF
 systemctl daemon-reload
 systemctl enable --now cools-spot.service
 
-echo "==> Nginx reverse proxy on port $HTTP_PORT + 443 (IP access, no domain)"
-# Self-signed cert so https://IP works (browser will warn; use Advanced → Continue).
-mkdir -p /etc/nginx/ssl
-if [[ ! -f /etc/nginx/ssl/cools-spot.crt ]]; then
-  openssl req -x509 -nodes -newkey rsa:2048 -days 825 \
-    -keyout /etc/nginx/ssl/cools-spot.key \
-    -out /etc/nginx/ssl/cools-spot.crt \
-    -subj "/CN=$PUBLIC_IP" \
-    -addext "subjectAltName=IP:$PUBLIC_IP" 2>/dev/null \
-  || openssl req -x509 -nodes -newkey rsa:2048 -days 825 \
-    -keyout /etc/nginx/ssl/cools-spot.key \
-    -out /etc/nginx/ssl/cools-spot.crt \
-    -subj "/CN=$PUBLIC_IP"
-fi
-
-# Stop other containers that may already own :80/:443
-if command -v docker >/dev/null 2>&1; then
+echo "==> Nginx reverse proxy on port $HTTP_PORT (leaves existing :80/:443 sites alone)"
+if [[ "$STOP_PORT_CONFLICTS" == "1" ]] && command -v docker >/dev/null 2>&1; then
   docker ps --format '{{.ID}} {{.Ports}}' | while read -r id ports; do
     if echo "$ports" | grep -Eq '(:80->|:443->)'; then
-      echo "Stopping container $id that binds host 80/443: $ports"
+      echo "STOP_PORT_CONFLICTS=1 — stopping container $id ($ports)"
       docker stop "$id" || true
     fi
   done
 fi
 
+# Do not steal default_server on 80/443 — only bind the shop port.
 cat > /etc/nginx/sites-available/cools-spot <<EOF
 server {
-    listen $HTTP_PORT default_server;
-    listen [::]:$HTTP_PORT default_server;
-    listen 443 ssl default_server;
-    listen [::]:443 ssl default_server;
+    listen $HTTP_PORT;
+    listen [::]:$HTTP_PORT;
     server_name _;
-
-    ssl_certificate     /etc/nginx/ssl/cools-spot.crt;
-    ssl_certificate_key /etc/nginx/ssl/cools-spot.key;
 
     client_max_body_size 20m;
 
@@ -171,8 +155,11 @@ server {
 }
 EOF
 
-rm -f /etc/nginx/sites-enabled/default
 ln -sfn /etc/nginx/sites-available/cools-spot /etc/nginx/sites-enabled/cools-spot
+# Restore stock default site if present (so :80 is not broken when we are on 8080).
+if [[ -f /etc/nginx/sites-available/default ]]; then
+  ln -sfn /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default || true
+fi
 nginx -t
 systemctl enable --now nginx
 systemctl reload nginx
@@ -180,7 +167,6 @@ systemctl reload nginx
 echo "==> Firewall"
 ufw allow OpenSSH || true
 ufw allow "$HTTP_PORT"/tcp || true
-ufw allow 443/tcp || true
 ufw --force enable || true
 
 sleep 2
@@ -191,9 +177,10 @@ cat <<MSG
 ========================================
 Cools Spot dashboard is live
 ========================================
-Open in browser (prefer HTTP if HTTPS shows a warning/404):
-  http://$PUBLIC_IP/
-  https://$PUBLIC_IP/   (self-signed cert — click Advanced → Continue)
+Open shop dashboard:
+  http://$PUBLIC_IP:$HTTP_PORT/
+
+Existing sites on :80 / :443 were not modified (unless STOP_PORT_CONFLICTS=1).
 
 Login:
   user: owner
