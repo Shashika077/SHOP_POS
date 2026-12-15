@@ -8,6 +8,7 @@ import '../core/colombo_time.dart';
 import '../core/stock_math.dart';
 import '../data/db/app_database.dart';
 import 'auth_service.dart';
+import 'inventory_service.dart';
 import 'media_store.dart';
 import 'sync_queue.dart';
 
@@ -85,8 +86,12 @@ class CatalogService {
     String? sku,
     String? photoSourcePath,
     bool trackStock = true,
+    List<RecipeLine>? recipe,
   }) async {
     _requireCatalogEditor(session);
+    if (recipe != null && (openingQty != 0 || !trackStock || sellingPriceCents <= 0)) {
+      throw AuthException('විකුණුම් මිල පරීක්ෂා කරන්න', 'Set a positive price and use stock from the recipe');
+    }
     final open = session.isOwner ? openingQty : 0;
     return _insertProduct(
       session: session,
@@ -102,6 +107,7 @@ class CatalogService {
       sellingPriceCents: sellingPriceCents,
       unitsPerPack: unitsPerPack,
       openingQty: open,
+      recipe: recipe,
       barcode: barcode,
       photoSourcePath: photoSourcePath,
     );
@@ -120,6 +126,10 @@ class CatalogService {
     int reorderLevel = 10,
     String? barcode,
     String? sku,
+    String? photoSourcePath,
+    int openingCostCents = 0,
+    DateTime? expiryDate,
+    int? scoopGrams,
   }) async {
     AuthService(db).requireOwner(session);
     return _insertProduct(
@@ -138,6 +148,10 @@ class CatalogService {
       unitsPerPack: unitsPerPack,
       openingQty: openingQty,
       barcode: barcode,
+      photoSourcePath: photoSourcePath,
+      openingCostCents: openingCostCents,
+      expiryDate: expiryDate,
+      scoopGrams: scoopGrams,
     );
   }
 
@@ -346,15 +360,23 @@ class CatalogService {
     int? emptyTubTareGrams,
     String? photoSourcePath,
     bool clearPhoto = false,
+    List<RecipeLine>? recipe,
   }) async {
     _requireCatalogEditor(session);
     final now = ColomboTime.now();
     final existingProduct =
         await (db.select(db.products)..where((p) => p.id.equals(productId)))
             .getSingle();
+    if (!existingProduct.isSellable) AuthService(db).requireOwner(session);
+    if (existingProduct.shopId != session.shop.id) {
+      throw AuthException('අවසර නැත', 'Not allowed');
+    }
+    if (nameEn.trim().isEmpty) throw AuthException('නම අවශ්‍යයි', 'Name is required');
+    if ((unitsPerPack ?? 1) <= 0 || (scoopGrams ?? 1) <= 0 || (sellingPriceCents ?? 0) < 0) {
+      throw AuthException('ප්‍රමාණය හෝ මිල වැරදියි', 'Check the quantity and price');
+    }
     String? nextPhoto = existingProduct.photoPath;
     if (clearPhoto) {
-      await media.deleteIfOwned(existingProduct.photoPath);
       nextPhoto = null;
     } else if (photoSourcePath != null &&
         photoSourcePath != existingProduct.photoPath) {
@@ -362,7 +384,6 @@ class CatalogService {
         source: File(photoSourcePath),
         kind: 'product_photo',
       );
-      await media.deleteIfOwned(existingProduct.photoPath);
       nextPhoto = saved;
     }
     await db.transaction(() async {
@@ -390,8 +411,15 @@ class CatalogService {
             barcode: barcode == null ? const Value.absent() : Value(barcode.trim().isEmpty ? null : barcode.trim()),
           ),
         );
-        if (barcode != null && barcode.trim().isNotEmpty) {
-          await _upsertBarcode(session.shop.id, pack.id, barcode.trim(), now);
+        if (barcode != null && barcode.trim() != pack.barcode) {
+          if (pack.barcode != null) {
+            await (db.delete(db.barcodeMaps)..where((b) =>
+                b.packId.equals(pack.id) &
+                b.codeNormalized.equals(BarcodeUtil.normalize(pack.barcode!)))).go();
+          }
+          if (barcode.trim().isNotEmpty) {
+            await _upsertBarcode(session.shop.id, pack.id, barcode.trim(), now);
+          }
         }
       }
       if (scoopGrams != null) {
@@ -418,21 +446,44 @@ class CatalogService {
         eventType: 'product_update',
         payload: {
           'productId': productId,
+          'sku': existingProduct.sku,
+          'stockUnit': existingProduct.stockUnit,
+          'baseUnit': existingProduct.baseUnit,
+          'sellable': existingProduct.isSellable,
+          'kind': existingProduct.kind,
+          'trackStock': existingProduct.trackStock,
+          'reorderLevel': existingProduct.reorderLevel,
           'nameEn': nameEn.trim(),
           'nameSi': nameSi.trim().isEmpty ? nameEn.trim() : nameSi.trim(),
           'category': category,
           'imageKey': imageKey,
           'hasPhoto': nextPhoto != null,
           'isActive': isActive,
-          'sellingPriceCents': sellingPriceCents,
-          'unitsPerPack': unitsPerPack,
-          'barcode': barcode,
+          'sellingPriceCents': sellingPriceCents ?? pack?.sellingPriceCents,
+          'unitsPerPack': unitsPerPack ?? pack?.unitsPerPack,
+          'barcode': barcode ?? pack?.barcode,
           'scoopGrams': scoopGrams,
           'emptyTubTareGrams': emptyTubTareGrams,
           'packId': pack?.id,
         },
       );
+      if (recipe != null) await _saveRecipe(session, productId, recipe);
     });
+    if (nextPhoto != existingProduct.photoPath) {
+      await media.deleteIfOwned(existingProduct.photoPath);
+    }
+  }
+
+  // Called inside the product transaction. Invalid lines roll back the pack,
+  // barcode, product and both sync events along with the recipe.
+  Future<void> _saveRecipe(AuthSession session, String id, List<RecipeLine> lines) async {
+    final ids = lines.map((l) => l.stockItemId).toSet();
+    if (lines.isEmpty || lines.any((l) => l.isUnresolved) || ids.length != lines.length) {
+      throw AuthException('තොග අයිතම තෝරන්න', 'Choose each stock item once');
+    }
+    await InventoryService(db, sync).setRecipe(
+      session: session, sellableProductId: id, lines: lines,
+    );
   }
 
   Future<void> addStock({
@@ -443,41 +494,9 @@ class CatalogService {
   }) async {
     AuthService(db).requireOwner(session);
     if (qty <= 0) throw AuthException('ප්‍රමාණය වැරදියි', 'Quantity must be positive');
-    final now = ColomboTime.now();
     await db.transaction(() async {
-      var bal = await (db.select(db.stockBalances)..where((b) => b.productId.equals(productId)))
-          .getSingleOrNull();
-      if (bal == null) {
-        await db.into(db.stockBalances).insert(StockBalancesCompanion.insert(
-              productId: productId,
-              quantity: 0,
-              updatedAt: now,
-            ));
-        bal = await (db.select(db.stockBalances)..where((b) => b.productId.equals(productId)))
-            .getSingle();
-      }
-      final newBal = bal.quantity + qty;
-      await (db.update(db.stockBalances)..where((b) => b.productId.equals(productId))).write(
-        StockBalancesCompanion(quantity: Value(newBal), updatedAt: Value(now)),
-      );
-      await db.into(db.stockMovements).insert(StockMovementsCompanion.insert(
-            id: _uuid.v4(),
-            shopId: session.shop.id,
-            productId: productId,
-            reason: 'adjustment_in',
-            deltaQty: qty,
-            balanceAfter: newBal,
-            refType: const Value('adjustment'),
-            operatorId: session.user.id,
-            note: Value(note),
-            createdAt: now,
-          ));
-      await sync.enqueueInTransaction(
-        shopId: session.shop.id,
-        deviceId: session.device.id,
-        eventType: 'stock_adjust',
-        payload: {'productId': productId, 'delta': qty, 'balance': newBal},
-      );
+      final current = await balanceOf(productId);
+      await _adjustStock(session, productId, current, current + qty, note, add: true);
     });
   }
 
@@ -489,42 +508,47 @@ class CatalogService {
   }) async {
     AuthService(db).requireOwner(session);
     if (quantity < 0) throw AuthException('ප්‍රමාණය වැරදියි', 'Quantity cannot be negative');
-    final now = ColomboTime.now();
     await db.transaction(() async {
-      var bal = await (db.select(db.stockBalances)..where((b) => b.productId.equals(productId)))
-          .getSingleOrNull();
-      if (bal == null) {
-        await db.into(db.stockBalances).insert(StockBalancesCompanion.insert(
-              productId: productId,
-              quantity: 0,
-              updatedAt: now,
-            ));
-        bal = await (db.select(db.stockBalances)..where((b) => b.productId.equals(productId)))
-            .getSingle();
-      }
-      final delta = quantity - bal.quantity;
-      await (db.update(db.stockBalances)..where((b) => b.productId.equals(productId))).write(
-        StockBalancesCompanion(quantity: Value(quantity), updatedAt: Value(now)),
-      );
-      await db.into(db.stockMovements).insert(StockMovementsCompanion.insert(
-            id: _uuid.v4(),
-            shopId: session.shop.id,
-            productId: productId,
-            reason: 'adjustment_set',
-            deltaQty: delta,
-            balanceAfter: quantity,
-            refType: const Value('adjustment'),
-            operatorId: session.user.id,
-            note: Value(note),
-            createdAt: now,
-          ));
-      await sync.enqueueInTransaction(
-        shopId: session.shop.id,
-        deviceId: session.device.id,
-        eventType: 'stock_adjust',
-        payload: {'productId': productId, 'set': quantity, 'delta': delta},
-      );
+      await _adjustStock(session, productId, await balanceOf(productId), quantity, note, add: false);
     });
+  }
+
+  Future<void> _adjustStock(AuthSession session, String productId, int current,
+      int quantity, String? note, {required bool add}) async {
+    final product = await (db.select(db.products)
+          ..where((p) => p.id.equals(productId) & p.shopId.equals(session.shop.id)))
+        .getSingleOrNull();
+    if (product == null) throw AuthException('භාණ්ඩය නැත', 'Item not found');
+    final now = ColomboTime.now();
+    final delta = quantity - current;
+    if (delta == 0) return;
+    final reason = add ? 'adjustment_in' : 'adjustment_set';
+    if (delta < 0) {
+      await InventoryService(db, sync).consumeStock(
+        session: session, productId: productId, qty: -delta,
+        now: now, reason: reason, refType: 'adjustment', note: note,
+        allowExpired: true,
+      );
+    } else {
+      await db.into(db.stockBatches).insert(StockBatchesCompanion.insert(
+        id: _uuid.v4(), shopId: session.shop.id, productId: productId,
+        qtyPurchased: delta, qtyRemaining: delta, purchasedAt: now, createdAt: now,
+      ));
+      await db.into(db.stockBalances).insertOnConflictUpdate(StockBalancesCompanion.insert(
+        productId: productId, quantity: quantity, updatedAt: now,
+      ));
+      await db.into(db.stockMovements).insert(StockMovementsCompanion.insert(
+        id: _uuid.v4(), shopId: session.shop.id, productId: productId,
+        reason: reason, deltaQty: delta, balanceAfter: quantity,
+        refType: const Value('adjustment'), operatorId: session.user.id,
+        note: Value(note), createdAt: now,
+      ));
+    }
+    await sync.enqueueInTransaction(
+      shopId: session.shop.id, deviceId: session.device.id,
+      eventType: 'stock_adjust',
+      payload: {'productId': productId, if (!add) 'set': quantity, 'delta': delta, 'balance': quantity},
+    );
   }
 
   Future<String> _insertProduct({
@@ -548,13 +572,22 @@ class CatalogService {
     String? packLabel,
     String? packLabelSi,
     String? photoSourcePath,
+    List<RecipeLine>? recipe,
+    int openingCostCents = 0,
+    DateTime? expiryDate,
   }) async {
     if (nameEn.isEmpty) throw AuthException('නම අවශ්‍යයි', 'Name is required');
+    if (!StockMath.baseUnits.contains(stockUnit) || unitsPerPack <= 0 ||
+        openingQty < 0 || openingCostCents < 0 || (scoopGrams ?? 1) <= 0 ||
+        (openingQty == 0 && (openingCostCents > 0 || expiryDate != null))) {
+      throw AuthException('ආරම්භක තොගය පරීක්ෂා කරන්න', 'Check the opening stock and pack size');
+    }
     final dup = await (db.select(db.products)..where((p) => p.sku.equals(sku))).getSingleOrNull();
     if (dup != null) throw AuthException('SKU දැනටමත් ඇත', 'SKU already exists');
 
     final productId = _uuid.v4();
     final packId = _uuid.v4();
+    final batchId = openingQty > 0 ? _uuid.v4() : null;
     final now = ColomboTime.now();
     String? photoPath;
     if (photoSourcePath != null && photoSourcePath.isNotEmpty) {
@@ -600,11 +633,17 @@ class CatalogService {
             quantity: openingQty,
             updatedAt: now,
           ));
-      if (openingQty > 0) {
+      if (batchId != null) {
         await db.into(db.stockBatches).insert(StockBatchesCompanion.insert(
-              id: _uuid.v4(),
+              id: batchId,
               shopId: session.shop.id,
               productId: productId,
+              packId: Value(packId),
+              unitsPerPackSnapshot: Value(unitsPerPack),
+              unopenedPacks: Value(openingQty ~/ unitsPerPack),
+              costCents: Value(openingCostCents),
+              expiryDate: Value(expiryDate),
+              expiryKnown: Value(expiryDate != null),
               batchCode: Value('OPEN-$sku'),
               qtyPurchased: openingQty,
               qtyRemaining: openingQty,
@@ -654,10 +693,14 @@ class CatalogService {
           'unitsPerPack': unitsPerPack,
           'barcode': barcode,
           'openingQty': openingQty,
+          'batchId': batchId,
+          'costCents': openingCostCents,
+          'expiry': expiryDate?.toIso8601String(),
           'scoopGrams': scoopGrams,
           'emptyTubTareGrams': emptyTubTareGrams,
         },
       );
+      if (recipe != null) await _saveRecipe(session, productId, recipe);
     });
     return productId;
   }

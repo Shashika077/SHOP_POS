@@ -31,6 +31,8 @@ Future<void> seedDemoShop(
   if (version?.value == kDemoDataVersion) return;
 
   final shops = await db.select(db.shops).get();
+  // A live counter has no demo version. Its catalogue must survive restarts.
+  if (shops.any((shop) => shop.mode == 'live')) return;
   if (shops.isNotEmpty || version != null) {
     await _wipeLocalDemo(db);
   }

@@ -4,6 +4,16 @@ class Money implements Comparable<Money> {
 
   const Money(this.cents);
 
+  /// Amount entered on a price or cost form, in rupees.
+  static Money? tryAmount(String input) {
+    final value = input.trim();
+    if (!RegExp(r'^(?:\d{1,9}|\d{1,3}(?:,\d{3}){1,2})(?:\.\d{1,2})?$').hasMatch(value)) {
+      return null;
+    }
+    final amount = Money.parse(value);
+    return amount.cents <= 2147483647 ? amount : null;
+  }
+
   factory Money.lkr(num rupees) {
     if (rupees is int) return Money(rupees * 100);
     return Money((rupees * 100).round());

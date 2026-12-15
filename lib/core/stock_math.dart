@@ -227,7 +227,8 @@ class StockMath {
     final remainder = total % flavourIds.length;
     final out = <String, int>{};
     for (var i = 0; i < flavourIds.length; i++) {
-      out[flavourIds[i]] = per + (i < remainder ? 1 : 0);
+      final id = flavourIds[i];
+      out[id] = (out[id] ?? 0) + per + (i < remainder ? 1 : 0);
     }
     return out;
   }

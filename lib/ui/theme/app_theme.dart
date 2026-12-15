@@ -178,11 +178,22 @@ class AppTheme {
       ),
       chipTheme: ChipThemeData(
         backgroundColor: surface,
-        selectedColor: berry.withValues(alpha: 0.08),
-        side: const BorderSide(color: border),
+        selectedColor: berry,
+        disabledColor: border,
+        secondarySelectedColor: berry,
+        side: const BorderSide(color: border, width: 1.5),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-        labelStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+        labelStyle: const TextStyle(
+          fontWeight: FontWeight.w700,
+          fontSize: 14,
+          color: ink,
+        ),
+        secondaryLabelStyle: const TextStyle(
+          fontWeight: FontWeight.w700,
+          fontSize: 14,
+          color: Colors.white,
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       ),
     );
   }

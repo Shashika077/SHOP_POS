@@ -247,10 +247,10 @@ class _OwnerHomeScreenState extends State<OwnerHomeScreen> {
                       ),
                       const SizedBox(height: 30),
                       _sectionHeading(
-                        s.quickActions,
+                        s.isSi ? 'සරල පියවර 3ක්' : 'How this shop works',
                         s.isSi
-                            ? 'දෛනික වැඩ පහසුවෙන් කරන්න'
-                            : 'Everything you need for the day',
+                            ? 'තොගය → විකුණුම් අයිතම → විකුණන්න'
+                            : 'Inventory → selling item → sell',
                       ),
                       const SizedBox(height: 16),
                       LayoutBuilder(
@@ -264,11 +264,35 @@ class _OwnerHomeScreenState extends State<OwnerHomeScreen> {
                               (box.maxWidth - (columns - 1) * 14) / columns;
                           final actions = [
                             _ActionCard(
-                              icon: Icons.point_of_sale_rounded,
-                              title: s.sell,
+                              icon: Icons.inventory_2_outlined,
+                              title: s.isSi
+                                  ? '1. තොගය එක් කරන්න'
+                                  : '1. Add inventory',
                               detail: s.isSi
-                                  ? 'නව විකුණුමක් ආරම්භ කරන්න'
-                                  : 'Start a new sale',
+                                  ? 'උදා: අයිස්ක්‍රීම් ටැංකි 5L × 5, කෝන්, ටිෂූ'
+                                  : 'E.g. 5L ice cream tanks × 5, cones, tissues',
+                              color: AppTheme.mint,
+                              onTap: () => widget.onNavigate(3),
+                            ),
+                            _ActionCard(
+                              icon: Icons.playlist_add_check_rounded,
+                              title: s.isSi
+                                  ? '2. විකුණුම් අයිතමය සාදන්න'
+                                  : '2. Create selling item',
+                              detail: s.isSi
+                                  ? 'තොගයෙන් තෝරා එකකට කොපමණද කියන්න'
+                                  : 'Pick stock pieces and amount per sale',
+                              color: const Color(0xFFC45C26),
+                              onTap: widget.onOpenCatalog,
+                            ),
+                            _ActionCard(
+                              icon: Icons.point_of_sale_rounded,
+                              title: s.isSi
+                                  ? '3. විකුණන්න'
+                                  : '3. Sell at the till',
+                              detail: s.isSi
+                                  ? 'විකුණුමකදී තොගය ස්වයංක්‍රීයව අඩු වේ'
+                                  : 'Stock reduces automatically on each sale',
                               color: AppTheme.berry,
                               onTap: () => widget.onNavigate(1),
                             ),
@@ -276,46 +300,19 @@ class _OwnerHomeScreenState extends State<OwnerHomeScreen> {
                               icon: Icons.move_to_inbox_outlined,
                               title: s.openReceive,
                               detail: s.isSi
-                                  ? 'ලැබුණු බඩු තොගයට එක් කරන්න'
-                                  : 'Add incoming deliveries',
-                              color: AppTheme.mint,
-                              onTap: widget.onOpenReceive,
-                            ),
-                            _ActionCard(
-                              icon: Icons.inventory_2_outlined,
-                              title: s.openStock,
-                              detail: s.isSi
-                                  ? 'පවතින තොගය බලන්න'
-                                  : 'Check available inventory',
+                                  ? 'නැවත ලැබුණු බඩු තොගයට එක් කරන්න'
+                                  : 'Add a delivery to existing stock',
                               color: const Color(0xFF6172B5),
-                              onTap: () => widget.onNavigate(3),
-                            ),
-                            _ActionCard(
-                              icon: Icons.balance_outlined,
-                              title: s.openCount,
-                              detail: s.isSi
-                                  ? 'තොග ප්‍රමාණ තහවුරු කරන්න'
-                                  : 'Reconcile stock quantities',
-                              color: const Color(0xFFB47724),
-                              onTap: () => widget.onNavigate(3),
+                              onTap: widget.onOpenReceive,
                             ),
                             _ActionCard(
                               icon: Icons.sell_outlined,
                               title: s.openPrices,
                               detail: s.isSi
-                                  ? 'නිෂ්පාදන මිල කළමනාකරණය'
-                                  : 'Manage product prices',
+                                  ? 'විකුණුම් මිල ඉක්මනින් වෙනස් කරන්න'
+                                  : 'Quickly change selling prices',
                               color: const Color(0xFF9262A3),
                               onTap: widget.onOpenPrices,
-                            ),
-                            _ActionCard(
-                              icon: Icons.playlist_add_rounded,
-                              title: s.openManageItems,
-                              detail: s.isSi
-                                  ? 'නව භාණ්ඩ / රස / තොගය'
-                                  : 'Add items, flavours & stock',
-                              color: const Color(0xFFC45C26),
-                              onTap: widget.onOpenCatalog,
                             ),
                             _ActionCard(
                               icon: Icons.bar_chart_rounded,

@@ -74,14 +74,47 @@ class SalesService {
     return 'CS-$next';
   }
 
-  Future<SellableAvailability> validateCartItem(CartItem item) {
-    return inventory.sellableStatus(
-      product: item.product,
-      variantId: item.variant?.id,
-      flavourProductIds: item.flavourProductIds,
-      scoopCount: item.scoopCount,
-      quantity: item.quantity,
-    );
+  static List<CartItem> _snapshot(List<CartItem> items) => [
+    for (final i in items)
+      CartItem(
+        product: i.product,
+        pack: i.pack,
+        variant: i.variant,
+        quantity: i.quantity,
+        flavourProductIds: List.unmodifiable(i.flavourProductIds),
+        scoopCount: i.scoopCount,
+      ),
+  ];
+
+  Future<SellableAvailability> validateCartItem(CartItem item) =>
+      validateCart([item]);
+
+  Future<SellableAvailability> validateCart(List<CartItem> items) async {
+    if (items.isEmpty) {
+      return const SellableAvailability(status: SellableAvailabilityStatus.ready);
+    }
+    final order = await _prepareCart(_snapshot(items), items.first.product.shopId);
+    return order.status;
+  }
+
+  Future<({List<RecipeOrderLine> lines, SellableAvailability status})> _prepareCart(
+    List<CartItem> items,
+    String shopId, {
+    DateTime? now,
+  }) async {
+    final lines = <RecipeOrderLine>[];
+    for (final item in items) {
+      final recipe = await inventory.resolveRecipe(
+        product: item.product,
+        variantId: item.variant?.id,
+        flavourProductIds: item.flavourProductIds,
+        scoopCount: item.scoopCount,
+        allowEmpty: true,
+      );
+      lines.add((product: item.product, recipe: recipe, quantity: item.quantity));
+    }
+    final status = await inventory.checkRecipes(lines, shopId: shopId, now: now);
+    return (lines: lines, status: status);
   }
 
   Future<Sale> checkout({
@@ -100,46 +133,19 @@ class SalesService {
       throw AuthException('QR ගෙවීම තහවුරු කරන්න', 'Confirm QR payment');
     }
 
-    final total = items.fold<int>(0, (s, i) => s + i.lineTotalCents);
+    // The UI can edit the cart while SQLite is awaiting I/O.
+    final cart = _snapshot(items);
+    final total = cart.fold<int>(0, (s, i) => s + i.lineTotalCents);
     if (paymentType == 'cash' && tenderedCents < total) {
       throw AuthException('මුදල් ප්‍රමාණවත් නැත', 'Insufficient tender');
     }
     final change = paymentType == 'cash' ? tenderedCents - total : 0;
     final saleId = forcedSaleId ?? _uuid.v4();
-    final fingerprint = cartFingerprint(items);
+    final fingerprint = cartFingerprint(cart);
     final now = ColomboTime.now();
 
-    // Idempotent retry: check existing sale BEFORE availability (stock may be 0).
-    final existingEarly = await (db.select(db.sales)
-          ..where((s) => s.id.equals(saleId)))
-        .getSingleOrNull();
-    if (existingEarly != null) {
-      final fpMeta = await (db.select(db.appMeta)
-            ..where((m) => m.key.equals('sale_fp_$saleId')))
-          .getSingleOrNull();
-      if (fpMeta != null && fpMeta.value != fingerprint) {
-        throw AuthException(
-          'විකුණුම් ID භාවිතයේ',
-          'Sale ID already used for a different order',
-        );
-      }
-      return existingEarly;
-    }
-
-    // Pre-validate entire cart before mutating stock.
-    for (final item in items) {
-      final status = await validateCartItem(item);
-      if (!status.canSell) {
-        final msg = status.detailsEn.isEmpty
-            ? 'Item not available'
-            : status.detailsEn.join('; ');
-        final msgSi = status.detailsSi.isEmpty
-            ? 'භාණ්ඩය ලබා ගත නොහැක'
-            : status.detailsSi.join('; ');
-        throw AuthException(msgSi, msg);
-      }
-    }
-
+    // Check the sale ID first, then validate and deduct the very same recipes
+    // within one transaction. A retry can succeed even after the last portion.
     await db.transaction(() async {
       final existing = await (db.select(db.sales)
             ..where((s) => s.id.equals(saleId)))
@@ -148,7 +154,8 @@ class SalesService {
         final fpMeta = await (db.select(db.appMeta)
               ..where((m) => m.key.equals('sale_fp_$saleId')))
             .getSingleOrNull();
-        if (fpMeta != null && fpMeta.value != fingerprint) {
+        if (existing.shopId != session.shop.id ||
+            (fpMeta != null && fpMeta.value != fingerprint)) {
           throw AuthException(
             'විකුණුම් ID භාවිතයේ',
             'Sale ID already used for a different order',
@@ -157,6 +164,13 @@ class SalesService {
         return; // race-safe idempotent
       }
 
+      final order = await _prepareCart(cart, session.shop.id, now: now);
+      if (!order.status.canSell) {
+        throw AuthException(
+          order.status.detailsSi.join('\n'),
+          order.status.detailsEn.join('\n'),
+        );
+      }
       final bill = await _nextBillNumber(session.shop.id);
       await db.into(db.sales).insert(
             SalesCompanion.insert(
@@ -179,14 +193,9 @@ class SalesService {
             AppMetaCompanion.insert(key: 'sale_fp_$saleId', value: fingerprint),
           );
 
-      for (final item in items) {
-        final recipe = await inventory.resolveRecipe(
-          product: item.product,
-          variantId: item.variant?.id,
-          flavourProductIds: item.flavourProductIds,
-          scoopCount: item.scoopCount,
-          allowEmpty: true,
-        );
+      final allTakes = <BatchTake>[];
+      for (final (index, item) in cart.indexed) {
+        final recipe = order.lines[index].recipe;
         final lineId = _uuid.v4();
         var deducted = 0;
         final takes = <BatchTake>[];
@@ -197,10 +206,12 @@ class SalesService {
               recipe: recipe,
               saleQuantity: item.quantity,
               saleId: saleId,
+              shiftId: shiftId,
               now: now,
             ),
           );
           deducted = takes.fold<int>(0, (s, t) => s + t.qty);
+          allTakes.addAll(takes);
         }
 
         await db.into(db.saleLines).insert(
@@ -266,7 +277,7 @@ class SalesService {
           );
 
       final linePayload = <Map<String, dynamic>>[];
-      for (final item in items) {
+      for (final item in cart) {
         linePayload.add({
           'productId': item.product.id,
           'sku': item.product.sku,
@@ -288,6 +299,14 @@ class SalesService {
           'businessDate': businessDate,
           'fingerprint': fingerprint,
           'lines': linePayload,
+          'stockDeductions': [
+            for (final take in allTakes)
+              {
+                'productId': take.stockItemId,
+                'qty': take.qty,
+                'batchId': take.batchId,
+              },
+          ],
         },
       );
     });
@@ -310,6 +329,7 @@ class SalesService {
     if (refundCents <= 0) {
       throw AuthException('ආපසු මුදල වැරදියි', 'Refund amount must be positive');
     }
+    return db.transaction(() async {
     final original = await (db.select(db.sales)
           ..where((s) => s.id.equals(originalSaleId)))
         .getSingle();
@@ -356,6 +376,7 @@ class SalesService {
 
     // Prior returns for this sale (positive restore movements / refund COGS abs).
     final priorReturnQty = <String, int>{};
+    final priorReturnsByBatch = <String, int>{};
     for (final r in priorRefunds) {
       final costs = await (db.select(db.saleIngredientCosts)
             ..where((c) => c.saleId.equals(r.id)))
@@ -364,6 +385,10 @@ class SalesService {
         // Refund cost rows store negative cost and positive qty returned.
         priorReturnQty[c.stockItemId] =
             (priorReturnQty[c.stockItemId] ?? 0) + c.qty;
+        final batch = c.batchId;
+        if (batch != null) {
+          priorReturnsByBatch[batch] = (priorReturnsByBatch[batch] ?? 0) + c.qty;
+        }
       }
     }
 
@@ -381,11 +406,6 @@ class SalesService {
         );
       }
     }
-
-    await db.transaction(() async {
-      final raced = await (db.select(db.sales)..where((s) => s.id.equals(opId)))
-          .getSingleOrNull();
-      if (raced != null) return;
 
       await db.into(db.sales).insert(
             SalesCompanion.insert(
@@ -420,6 +440,7 @@ class SalesService {
       }
 
       // Restore stock against original batch takes (reverse order).
+      final restored = <Map<String, Object?>>[];
       for (final e in returnToStockQty.entries) {
         var remaining = e.value;
         if (remaining <= 0) continue;
@@ -434,12 +455,13 @@ class SalesService {
 
         for (final take in takes) {
           if (remaining <= 0) break;
-          final alreadyForBatch = await _returnedQtyForBatch(
-            originalSaleId: originalSaleId,
-            batchId: take.batchId!,
-            priorRefundIds: priorRefunds.map((r) => r.id).toList(),
-          );
-          final available = take.qty - alreadyForBatch;
+          // Two products can consume the same batch. Allocate a previous
+          // return only once across their takes, not once per order line.
+          final batchId = take.batchId!;
+          final already = priorReturnsByBatch[batchId] ?? 0;
+          final skipped = already < take.qty ? already : take.qty;
+          priorReturnsByBatch[batchId] = already - skipped;
+          final available = take.qty - skipped;
           if (available <= 0) continue;
           final give = remaining < available ? remaining : available;
           final batch = await (db.select(db.stockBatches)
@@ -487,6 +509,7 @@ class SalesService {
                   createdAt: now,
                 ),
               );
+          restored.add({'productId': e.key, 'qty': give, 'batchId': batchId});
           remaining -= give;
         }
 
@@ -541,6 +564,7 @@ class SalesService {
                   createdAt: now,
                 ),
               );
+          restored.add({'productId': e.key, 'qty': remaining, 'batchId': null});
           remaining = 0;
         }
 
@@ -561,24 +585,11 @@ class SalesService {
           'originalSaleId': originalSaleId,
           'refundCents': refundCents,
           'returnToStock': returnToStockQty,
+          'stockReturns': restored,
         },
       );
+      return opId;
     });
-    return opId;
-  }
-
-  Future<int> _returnedQtyForBatch({
-    required String originalSaleId,
-    required String batchId,
-    required List<String> priorRefundIds,
-  }) async {
-    if (priorRefundIds.isEmpty) return 0;
-    final rows = await (db.select(db.saleIngredientCosts)
-          ..where(
-            (c) => c.saleId.isIn(priorRefundIds) & c.batchId.equals(batchId),
-          ))
-        .get();
-    return rows.fold<int>(0, (s, c) => s + c.qty);
   }
 
   Money totalOf(List<CartItem> items) =>

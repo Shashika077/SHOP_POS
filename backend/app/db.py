@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 import psycopg2
 import psycopg2.extras
 from flask import current_app, g
@@ -59,6 +61,13 @@ CREATE TABLE IF NOT EXISTS sales_mirror (
   business_date DATE NOT NULL,
   payload JSONB NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS catalog_stock_returns (
+  shop_id TEXT NOT NULL,
+  refund_id TEXT NOT NULL,
+  original_sale_id TEXT,
+  PRIMARY KEY (shop_id, refund_id)
 );
 
 CREATE TABLE IF NOT EXISTS daily_product_stats (
@@ -304,14 +313,11 @@ def apply_events(shop_id, device_id, events):
             )
             for ev in events:
                 eid = ev["id"]
-                cur.execute("SELECT 1 FROM sync_events WHERE id=%s", (eid,))
-                if cur.fetchone():
-                    acked.append(eid)
-                    continue
                 cur.execute(
                     """
                     INSERT INTO sync_events(id, shop_id, device_id, sequence, event_type, payload, created_at, applied_at)
                     VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s, NOW())
+                    ON CONFLICT (id) DO NOTHING
                     """,
                     (
                         eid,
@@ -323,7 +329,8 @@ def apply_events(shop_id, device_id, events):
                         ev.get("createdAt"),
                     ),
                 )
-                _mirror_event(cur, shop_id, ev)
+                if cur.rowcount:
+                    _mirror_event(cur, shop_id, ev)
                 acked.append(eid)
             cur.execute(
                 """
@@ -368,20 +375,47 @@ def _mirror_event(cur, shop_id, ev):
                 psycopg2.extras.Json(payload),
             ),
         )
-        _rollup_sale_lines(cur, shop_id, payload, biz)
+        # A retried checkout can have a fresh event ID but the same sale ID.
+        if cur.rowcount:
+            _apply_stock_changes(cur, shop_id, payload.get("stockDeductions"), -1)
+            _rollup_sale_lines(cur, shop_id, payload, biz)
+    elif etype == "refund":
+        returns = payload.get("stockReturns")
+        if returns is None:
+            returns = [
+                {"productId": pid, "qty": qty}
+                for pid, qty in (payload.get("returnToStock") or {}).items()
+            ]
+        if not returns:
+            return
+        cur.execute(
+            """
+            INSERT INTO catalog_stock_returns(shop_id, refund_id, original_sale_id)
+            VALUES (%s,%s,%s) ON CONFLICT DO NOTHING
+            """,
+            (shop_id, payload.get("refundId") or ev["id"], payload.get("originalSaleId")),
+        )
+        if cur.rowcount:
+            _apply_stock_changes(cur, shop_id, returns, 1)
     elif etype == "product_create":
         _upsert_product_from_payload(cur, shop_id, payload, create=True)
     elif etype == "recipe_set":
         _apply_recipe_set(cur, shop_id, payload)
     elif etype == "stock_receive":
-        _apply_stock_receive(cur, shop_id, payload)
+        for i, line in enumerate(payload.get("lines", [payload])):
+            receipt = payload.get("receiptId") or payload.get("purchaseId")
+            _apply_stock_receive(cur, shop_id, {
+                **line,
+                "purchaseId": line.get("purchaseId") or receipt,
+                "batchId": line.get("batchId") or f"{receipt or ev['id']}:{i}",
+            })
     elif etype in ("stock_waste", "waste"):
         _apply_stock_waste(cur, shop_id, payload)
     elif etype == "product_update":
         _upsert_product_from_payload(cur, shop_id, payload, create=False)
     elif etype == "stock_adjust":
         pid = payload.get("productId")
-        if not pid:
+        if not _has_product(cur, shop_id, pid):
             return
         if "set" in payload and payload.get("set") is not None:
             qty = int(payload["set"])
@@ -414,6 +448,45 @@ def _mirror_event(cur, shop_id, ev):
               SET leftover = EXCLUDED.leftover, updated_at = NOW()
             """,
             (shop_id, sku, leftover),
+        )
+
+
+def _has_product(cur, shop_id, pid):
+    # Demo products are seeded locally and may never have a product_create.
+    if not pid:
+        return False
+    cur.execute(
+        "SELECT 1 FROM catalog_products WHERE id=%s AND shop_id=%s",
+        (pid, shop_id),
+    )
+    return cur.fetchone() is not None
+
+
+def _apply_stock_changes(cur, shop_id, changes, direction):
+    """Mirror the POS allocations, independent of later edits to a recipe."""
+    for line in changes or []:
+        pid = line.get("productId")
+        qty = int(line.get("qty") or 0)
+        if qty <= 0 or not _has_product(cur, shop_id, pid):
+            continue
+        delta = direction * qty
+        # Flat legacy stock has no batch. Older opening batches may also only
+        # exist on the counter. Both still change the item's total balance.
+        if line.get("batchId"):
+            cur.execute(
+                """
+                UPDATE catalog_batches SET qty_remaining = GREATEST(0, qty_remaining + %s)
+                WHERE id=%s AND shop_id=%s AND product_id=%s
+                """,
+                (delta, line["batchId"], shop_id, pid),
+            )
+        cur.execute(
+            """
+            INSERT INTO catalog_stock(product_id, quantity) VALUES (%s, GREATEST(0, %s))
+            ON CONFLICT (product_id) DO UPDATE
+              SET quantity = GREATEST(0, catalog_stock.quantity + %s), updated_at = NOW()
+            """,
+            (pid, delta, delta),
         )
 
 

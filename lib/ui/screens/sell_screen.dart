@@ -1,4 +1,5 @@
 import 'package:drift/drift.dart' hide Column;
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
@@ -9,10 +10,29 @@ import '../../core/money.dart';
 import '../../core/product_icons.dart';
 import '../../data/db/app_database.dart';
 import '../../l10n/app_strings.dart';
+import '../../services/auth_service.dart';
+import '../../services/inventory_service.dart';
 import '../../services/sales_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/product_tile.dart';
 import '../widgets/webcam_barcode_sheet.dart';
+
+class _SaleOption {
+  final ProductVariant? variant;
+  final Product? flavour;
+  final int scoopCount;
+  final SellableAvailability stock;
+
+  const _SaleOption({
+    this.variant,
+    this.flavour,
+    this.scoopCount = 0,
+    required this.stock,
+  });
+
+  int? remaining(Map<String, int> reserved) =>
+      stock.canSell ? stock.maxQuantityAfter(reserved) : 0;
+}
 
 class SellScreen extends StatefulWidget {
   const SellScreen({super.key});
@@ -24,11 +44,14 @@ class _SellScreenState extends State<SellScreen> {
   List<Product> products = [];
   List<Product> flavours = [];
   Map<String, Pack> packs = {};
+  Map<String, List<_SaleOption>> _options = {};
+  Future<void> _edits = Future.value();
   final _search = TextEditingController();
   String _category = 'all';
   bool _loading = true;
   bool _checkingOut = false;
   String? _loadError;
+
   /// Kept across failed checkout retries for the same cart attempt.
   String? _pendingSaleId;
 
@@ -45,25 +68,59 @@ class _SellScreenState extends State<SellScreen> {
   }
 
   Future<void> _load() async {
+    final app = context.read<AppState>();
     try {
-      final db = context.read<AppState>().db;
-      final ps =
-          await (db.select(db.products)..where(
-                (p) => p.isSellable.equals(true) & p.isActive.equals(true),
+      final db = app.db;
+      final ps = await app.inventory.listSellables();
+      final allPacks =
+          await (db.select(db.packs)..where(
+                (p) => p.isDefaultSell.equals(true) & p.isActive.equals(true),
               ))
               .get();
-      final allPacks = await db.select(db.packs).get();
-      final map = <String, Pack>{};
-      for (final p in allPacks) {
-        if (p.isDefaultSell) map[p.productId] = p;
+      final flavourRows = (await app.catalog.listFlavours())
+          .where((p) => p.baseUnit == 'g')
+          .toList();
+      final variants = await (db.select(
+        db.productVariants,
+      )..where((v) => v.isActive.equals(true))).get();
+      final options = <String, List<_SaleOption>>{};
+      for (final p in ps) {
+        if (!mounted) return;
+        final legacy = await app.inventory.usesLegacyScoops(p);
+        final scoops = p.sku == 'scoop_double' ? 2 : 1;
+        options[p.id] = [
+          if (legacy)
+            for (final f in flavourRows)
+              _SaleOption(
+                flavour: f,
+                scoopCount: scoops,
+                stock: await app.inventory.sellableStatus(
+                  product: p,
+                  flavourProductIds: [f.id],
+                  scoopCount: scoops,
+                ),
+              )
+          else
+            _SaleOption(stock: await app.inventory.sellableStatus(product: p)),
+          for (final v in variants)
+            // The original single scoop includes a duplicate vanilla default.
+            if (v.sellableProductId == p.id &&
+                !(p.sku == 'scoop_single' && v.isDefault))
+              _SaleOption(
+                variant: v,
+                stock: await app.inventory.sellableStatus(
+                  product: p,
+                  variantId: v.id,
+                ),
+              ),
+        ];
       }
-      final catalog = context.read<AppState>().catalog;
-      final flavourRows = await catalog.listFlavours();
       if (!mounted) return;
       setState(() {
         products = ps;
-        packs = map;
+        packs = {for (final p in allPacks) p.productId: p};
         flavours = flavourRows;
+        _options = options;
         _loading = false;
         _loadError = null;
       });
@@ -76,59 +133,141 @@ class _SellScreenState extends State<SellScreen> {
     }
   }
 
-  Future<void> _onProduct(Product p) async {
+  // This is a preview only. Adding and paying both validate against live stock.
+  Map<String, int> _reserved(List<CartItem> cart) {
+    final reserved = <String, int>{};
+    for (final line in cart) {
+      final options = _options[line.product.id];
+      if (options == null) continue;
+      final choice = options
+          .where(
+            (o) =>
+                o.variant?.id == line.variant?.id &&
+                o.flavour?.id == line.flavourProductIds.firstOrNull,
+          )
+          .firstOrNull;
+      if (choice == null) continue;
+      for (final e in choice.stock.requiredByItem.entries) {
+        reserved[e.key] = (reserved[e.key] ?? 0) + e.value * line.quantity;
+      }
+    }
+    return reserved;
+  }
+
+  // A second tap or USB scan must see the first addition, even on a slow device.
+  void _edit(Future<void> Function(AppState app) action) {
+    if (_checkingOut) return;
+    _edits = _edits.then((_) async {
+      if (!mounted) return;
+      final app = context.read<AppState>();
+      try {
+        await action(app);
+      } catch (e) {
+        if (mounted) app.flashError(_error(e, app.s));
+      }
+    });
+  }
+
+  String _error(Object e, AppStrings s) =>
+      e is AuthException && s.isSi ? e.messageSi : e.toString();
+
+  Future<bool> _canSell(AppState app, List<CartItem> cart) async {
+    final status = await app.sales.validateCart(cart);
+    if (!mounted) return false;
+    if (status.canSell) return true;
+    final messages = app.s.isSi ? status.detailsSi : status.detailsEn;
+    app.flashError(
+      messages.isNotEmpty
+          ? messages.join('\n')
+          : (app.s.isSi ? 'විකිණීමට නොහැක' : 'Item unavailable'),
+    );
+    return false;
+  }
+
+  Future<void> _addOne(
+    AppState app,
+    CartItem item, {
+    bool scanned = false,
+  }) async {
+    final extra = CartItem(
+      product: item.product,
+      pack: item.pack,
+      variant: item.variant,
+      flavourProductIds: item.flavourProductIds,
+      scoopCount: item.scoopCount,
+    );
+    if (!await _canSell(app, [...app.cart, extra])) return;
+    final existing = app.cart
+        .where(
+          (line) =>
+              line.product.id == item.product.id &&
+              line.variant?.id == item.variant?.id &&
+              line.pack?.id == item.pack?.id &&
+              line.scoopCount == item.scoopCount &&
+              listEquals(line.flavourProductIds, item.flavourProductIds),
+        )
+        .firstOrNull;
+    _pendingSaleId = null;
+    if (existing == null) {
+      app.addToCart(extra);
+    } else {
+      app.updateCartQuantity(existing, existing.quantity + 1);
+    }
+    if (scanned) {
+      final p = item.product;
+      app.flashOk(app.s.scannedAdded(app.s.productName(p.nameSi, p.nameEn)));
+    } else if (app.lastError != null || app.lastSuccess != null) {
+      app.flashOk('');
+    }
+  }
+
+  void _changeQuantity(CartItem line, int delta) => _edit((app) async {
+    if (!app.cart.contains(line)) return;
+    if (delta > 0) {
+      await _addOne(app, line);
+    } else {
+      _pendingSaleId = null;
+      app.updateCartQuantity(line, line.quantity - 1);
+      app.flashOk('');
+    }
+  });
+
+  void _clearCart() => _edit((app) async {
+    _pendingSaleId = null;
+    app.clearCart();
+    app.flashOk('');
+  });
+
+  Future<void> _onProduct(Product p, {Pack? scannedPack}) async {
     final app = context.read<AppState>();
-    final pack = packs[p.id];
-    if (pack == null) {
+    final pack = scannedPack ?? packs[p.id];
+    if (pack == null || pack.sellingPriceCents <= 0) {
       app.flashError(app.s.noPrice);
       return;
     }
-    String? flavour;
-    final scoopCount = p.sku == 'scoop_double'
-        ? 2
-        : p.sku == 'scoop_single'
-        ? 1
-        : 0;
-    if (scoopCount > 0) {
-      flavour = await _pickFlavour();
-      if (flavour == null || !mounted) return;
-    }
-    final status = await app.inventory.sellableStatus(
-      product: p,
-      flavourProductIds: flavour == null ? [] : [flavour],
-      scoopCount: scoopCount,
-      quantity: 1,
-    );
-    if (!status.canSell) {
-      final msg = app.s.isSi
-          ? (status.detailsSi.isEmpty
-              ? 'විකුණීමට සූදානම් නැත'
-              : status.detailsSi.join('; '))
-          : (status.detailsEn.isEmpty
-              ? 'Not ready to sell'
-              : status.detailsEn.join('; '));
-      app.flashError(msg);
+    final options = _options[p.id] ?? [];
+    if (options.isEmpty) {
+      app.flashError(
+        app.s.isSi
+            ? 'අයිස්ක්‍රීම් රසයක් එක් කරන්න'
+            : 'Ask the owner to add an ice cream flavour.',
+      );
       return;
     }
-    for (final item in app.cart) {
-      if (item.product.id == p.id &&
-          item.pack?.id == pack.id &&
-          item.scoopCount == scoopCount &&
-          (flavour == null
-              ? item.flavourProductIds.isEmpty
-              : item.flavourProductIds.length == 1 &&
-                    item.flavourProductIds.first == flavour)) {
-        app.updateCartQuantity(item, item.quantity + 1);
-        return;
-      }
-    }
-    app.addToCart(
+    final choice = options.length == 1 && options.first.flavour == null
+        ? options.first
+        : await _pickOption(p, pack, options);
+    if (!mounted || choice == null) return;
+    await _addOne(
+      app,
       CartItem(
         product: p,
         pack: pack,
-        flavourProductIds: flavour == null ? [] : [flavour],
-        scoopCount: scoopCount,
+        variant: choice.variant,
+        flavourProductIds: [if (choice.flavour != null) choice.flavour!.id],
+        scoopCount: choice.scoopCount,
       ),
+      scanned: scannedPack != null,
     );
   }
 
@@ -141,7 +280,7 @@ class _SellScreenState extends State<SellScreen> {
       hint: s.scanHintWebcam,
     );
     if (code == null || !mounted) return;
-    await _sellByCode(code);
+    _edit((_) => _sellByCode(code));
   }
 
   Future<void> _sellByCode(String raw) async {
@@ -152,62 +291,83 @@ class _SellScreenState extends State<SellScreen> {
       return;
     }
     final pack = await app.stock.findPackByBarcode(raw);
-    if (pack == null) {
+    if (!mounted) return;
+    if (pack == null &&
+        products.any(
+          (p) => '${p.nameEn} ${p.nameSi}'.toLowerCase().contains(
+            raw.toLowerCase(),
+          ),
+        )) {
+      return;
+    }
+    if (_search.text.trim() == raw) setState(_search.clear);
+    final product = products.where((p) => p.id == pack?.productId).firstOrNull;
+    if (pack == null || !pack.isActive || product == null) {
       app.flashError(s.scannedUnknown);
       return;
     }
-    Product? product;
-    for (final p in products) {
-      if (p.id == pack.productId) {
-        product = p;
-        break;
-      }
-    }
-    product ??= await (app.db.select(app.db.products)
-          ..where((p) => p.id.equals(pack.productId)))
-        .getSingleOrNull();
-    if (product == null || !product.isSellable || !product.isActive) {
-      app.flashError(s.scannedUnknown);
-      return;
-    }
-    packs[product.id] = pack;
-    await _onProduct(product);
-    if (mounted) {
-      app.flashOk(s.scannedAdded(s.productName(product.nameSi, product.nameEn)));
-    }
+    await _onProduct(product, scannedPack: pack);
   }
 
-  Future<String?> _pickFlavour() async {
+  Future<_SaleOption?> _pickOption(
+    Product p,
+    Pack pack,
+    List<_SaleOption> options,
+  ) {
     final app = context.read<AppState>();
     final s = app.s;
-    if (flavours.isEmpty) {
-      app.flashError(
-        s.isSi
-            ? 'රස නැත — හිමිකරු Manage items වෙතින් එකතු කරන්න'
-            : 'No flavours — owner can add them in Manage items',
-      );
-      return null;
-    }
-    return showDialog<String>(
+    final reserved = _reserved(app.cart);
+    return showDialog<_SaleOption>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(s.pickFlavour),
+        title: Text(
+          options.every((o) => o.flavour != null)
+              ? s.pickFlavour
+              : s.productName(p.nameSi, p.nameEn),
+        ),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
         content: SizedBox(
-          width: 360,
-          child: ListView(
+          width: 380,
+          child: ListView.builder(
             shrinkWrap: true,
-            children: [
-              for (final f in flavours)
-                ListTile(
-                  leading: Icon(
-                    ProductIcons.byKey(f.imageKey, category: f.category).icon,
-                    color: ProductIcons.byKey(f.imageKey, category: f.category).color,
-                  ),
-                  title: Text(s.productName(f.nameSi, f.nameEn)),
-                  subtitle: Text(s.isSi ? f.nameEn : f.nameSi),
-                  onTap: () => Navigator.pop(ctx, f.id),
+            itemCount: options.length,
+            itemBuilder: (_, i) {
+              final option = options[i];
+              final f = option.flavour;
+              final v = option.variant;
+              final visual = ProductIcons.byKey(
+                f?.imageKey ?? p.imageKey,
+                category: p.category,
+              );
+              final remaining = option.remaining(reserved);
+              final amount = Money(
+                v?.sellingPriceCents ?? pack.sellingPriceCents,
+              );
+              return ListTile(
+                leading: Icon(visual.icon, color: visual.color),
+                title: Text(
+                  f != null
+                      ? s.productName(f.nameSi, f.nameEn)
+                      : v != null
+                      ? s.productName(v.nameSi, v.nameEn)
+                      : (s.isSi ? 'සාමාන්‍ය' : 'Regular'),
                 ),
-            ],
+                subtitle: Text(
+                  remaining == null
+                      ? amount.lkrLabel
+                      : '${amount.lkrLabel} · ${_stockLabel(option, remaining, s)}',
+                  style: TextStyle(
+                    color: remaining == 0 ? AppTheme.berry : AppTheme.muted,
+                  ),
+                ),
+                trailing: Icon(
+                  remaining == 0
+                      ? Icons.info_outline
+                      : Icons.add_circle_outline,
+                ),
+                onTap: () => Navigator.pop(ctx, option),
+              );
+            },
           ),
         ),
         actions: [
@@ -220,6 +380,19 @@ class _SellScreenState extends State<SellScreen> {
     );
   }
 
+  String _stockLabel(_SaleOption option, int remaining, AppStrings s) {
+    if (option.stock.status == SellableAvailabilityStatus.missingIngredient) {
+      return s.needsRecipe;
+    }
+    if (remaining == 0) {
+      if (option.stock.canSell) {
+        return s.isSi ? 'සියල්ල කරත්තයේ' : 'All in cart';
+      }
+      return s.isSi ? 'තොග අවසන්' : 'Sold out';
+    }
+    return s.stockAvailable('$remaining');
+  }
+
   Future<void> _checkout() async {
     if (_checkingOut) return;
     final app = context.read<AppState>();
@@ -228,17 +401,18 @@ class _SellScreenState extends State<SellScreen> {
       app.flashError(s.noShift);
       return;
     }
-    if (app.cart.isEmpty) return;
-    _pendingSaleId ??= const Uuid().v4();
-    final saleAttemptId = _pendingSaleId!;
+    setState(() => _checkingOut = true);
     try {
-      final pay = await showDialog<Map<String, dynamic>>(
+      await _edits;
+      if (!mounted || app.cart.isEmpty) return;
+      if (_pendingSaleId == null && !await _canSell(app, app.cart)) return;
+      if (!mounted) return;
+      final tendered = await showDialog<int>(
         context: context,
         builder: (ctx) => _PayDialog(total: app.sales.totalOf(app.cart)),
       );
-      if (pay == null || !mounted) return;
-      setState(() => _checkingOut = true);
-      final tendered = pay['tendered'] as int;
+      if (tendered == null || !mounted) return;
+      _pendingSaleId ??= const Uuid().v4();
       final changeCents = tendered - app.sales.totalOf(app.cart).cents;
       final sale = await app.sales.checkout(
         session: app.session!,
@@ -246,11 +420,12 @@ class _SellScreenState extends State<SellScreen> {
         items: List.of(app.cart),
         paymentType: 'cash',
         tenderedCents: tendered,
-        forcedSaleId: saleAttemptId,
+        forcedSaleId: _pendingSaleId,
       );
       _pendingSaleId = null;
       app.clearCart();
       app.rememberSale(sale.id);
+      if (mounted) await _load();
       final synced = await app.syncNow();
       if (!synced) {
         app.flashOk(s.saleSavedOffline);
@@ -277,7 +452,7 @@ class _SellScreenState extends State<SellScreen> {
         }
       }
     } catch (e) {
-      app.flashError(e.toString());
+      app.flashError(_error(e, s));
     } finally {
       if (mounted) setState(() => _checkingOut = false);
     }
@@ -299,7 +474,6 @@ class _SellScreenState extends State<SellScreen> {
   }
 
   Future<void> _showCart() async {
-    final app = context.read<AppState>();
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -314,10 +488,9 @@ class _SellScreenState extends State<SellScreen> {
             Navigator.pop(ctx);
             _checkout();
           },
-          onClearCart: () {
-            _pendingSaleId = null;
-            app.clearCart();
-          },
+          onClearCart: _clearCart,
+          onChange: _changeQuantity,
+          inSheet: true,
         ),
       ),
     );
@@ -329,11 +502,14 @@ class _SellScreenState extends State<SellScreen> {
     final s = app.s;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final wide = constraints.maxWidth >= 950;
+        final wide =
+            constraints.maxWidth >= 840 && constraints.maxHeight >= 440;
+        final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
         return Column(
           children: [
-            if (app.lastSuccess?.isNotEmpty == true ||
-                app.lastError?.isNotEmpty == true)
+            if (!keyboardOpen &&
+                (app.lastSuccess?.isNotEmpty == true ||
+                    app.lastError?.isNotEmpty == true))
               _Notice(
                 text: app.lastError?.isNotEmpty == true
                     ? app.lastError!
@@ -347,7 +523,7 @@ class _SellScreenState extends State<SellScreen> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Expanded(child: _catalogue(s)),
+                  Expanded(child: _catalogue(app)),
                   if (wide)
                     Container(
                       width: 350,
@@ -362,16 +538,14 @@ class _SellScreenState extends State<SellScreen> {
                         flavours: flavours,
                         busy: _checkingOut,
                         onCheckout: _checkout,
-                        onClearCart: () {
-                          _pendingSaleId = null;
-                          app.clearCart();
-                        },
+                        onClearCart: _clearCart,
+                        onChange: _changeQuantity,
                       ),
                     ),
                 ],
               ),
             ),
-            if (!wide)
+            if (!wide && !keyboardOpen)
               Container(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
                 decoration: const BoxDecoration(
@@ -384,21 +558,29 @@ class _SellScreenState extends State<SellScreen> {
                     children: [
                       Expanded(
                         child: TextButton.icon(
-                          onPressed: _showCart,
+                          onPressed: _checkingOut ? null : _showCart,
                           icon: const Icon(Icons.shopping_bag_outlined),
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                          ),
                           label: Text(
-                            '${app.cart.fold<int>(0, (n, item) => n + item.quantity)} ${s.isSi ? 'අයිතම' : 'items'}\n${app.sales.totalOf(app.cart).lkrLabel}',
+                            '${s.isSi ? 'කරත්තය' : 'Cart'} (${app.cart.fold<int>(0, (n, item) => n + item.quantity)})\n${app.sales.totalOf(app.cart).lkrLabel}',
                             style: const TextStyle(fontWeight: FontWeight.w700),
                           ),
                         ),
                       ),
                       const SizedBox(width: 8),
-                      FilledButton.icon(
-                        onPressed: app.cart.isEmpty || _checkingOut
-                            ? null
-                            : _checkout,
-                        icon: const Icon(Icons.payments_outlined, size: 20),
-                        label: Text(s.pay),
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: app.cart.isEmpty || _checkingOut
+                              ? null
+                              : _checkout,
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                          icon: const Icon(Icons.payments_outlined, size: 20),
+                          label: Text(s.pay),
+                        ),
                       ),
                     ],
                   ),
@@ -410,7 +592,14 @@ class _SellScreenState extends State<SellScreen> {
     );
   }
 
-  Widget _catalogue(AppStrings s) {
+  Widget _catalogue(AppState app) {
+    final s = app.s;
+    final reserved = _reserved(app.cart);
+    final quantities = <String, int>{};
+    for (final item in app.cart) {
+      final id = item.product.id;
+      quantities[id] = (quantities[id] ?? 0) + item.quantity;
+    }
     final query = _search.text.trim().toLowerCase();
     final filtered = products
         .where(
@@ -422,155 +611,126 @@ class _SellScreenState extends State<SellScreen> {
     final categories = ['all', ...products.map((p) => p.category).toSet()];
     return LayoutBuilder(
       builder: (context, constraints) {
-        final inset = constraints.maxWidth < 600 ? 16.0 : 24.0;
-        final columns = ((constraints.maxWidth - inset * 2 + 12) / 175)
-            .floor()
-            .clamp(1, 5);
+        final compact = constraints.maxWidth < 600;
+        final inset = compact ? 12.0 : 24.0;
         final textScale = MediaQuery.textScalerOf(context).scale(16) / 16;
+        final minWidth = compact ? 148.0 : 170.0;
+        final columns =
+            ((constraints.maxWidth - inset * 2 + 12) /
+                    (minWidth * textScale.clamp(1.0, 1.5)))
+                .floor()
+                .clamp(1, 6);
+        final chips = [
+          for (final category in categories)
+            ChoiceChip(
+              showCheckmark: false,
+              avatar: Icon(
+                _categoryIcon(category),
+                size: 18,
+                color: _category == category ? Colors.white : AppTheme.muted,
+              ),
+              label: Text(_categoryLabel(category, s)),
+              selected: _category == category,
+              selectedColor: AppTheme.ink,
+              labelStyle: TextStyle(
+                color: _category == category ? Colors.white : AppTheme.ink,
+                fontWeight: FontWeight.w600,
+              ),
+              side: BorderSide(
+                color: _category == category ? AppTheme.ink : AppTheme.border,
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
+              onSelected: (_) => setState(() => _category = category),
+            ),
+        ];
         return CustomScrollView(
           slivers: [
             SliverPadding(
-              padding: EdgeInsets.fromLTRB(inset, 24, inset, 0),
+              padding: EdgeInsets.fromLTRB(inset, compact ? 8 : 16, inset, 0),
               sliver: SliverToBoxAdapter(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      s.isSi ? 'නව ඇණවුමක්' : 'Make a new order',
-                      style: const TextStyle(
-                        fontSize: 26,
-                        fontWeight: FontWeight.w800,
-                        color: AppTheme.ink,
-                      ),
-                    ),
-                    const SizedBox(height: 5),
-                    Text(
-                      s.isSi
-                          ? 'අයිතමයක් තෝරන්න හෝ බාර්කෝඩ් ස්කෑන් කරන්න. මුදල් පමණි.'
-                          : 'Tap or scan a product. Cash only.',
-                      style: const TextStyle(
-                        color: AppTheme.muted,
-                        fontSize: 14,
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: FilledButton.tonalIcon(
-                            onPressed: _scanWithWebcam,
-                            icon: const Icon(Icons.videocam_outlined),
-                            label: Text(s.scanWithWebcam),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        OutlinedButton.icon(
-                          onPressed: _showLastReceipt,
-                          icon: const Icon(Icons.receipt_long_outlined, size: 18),
-                          label: Text(s.lastReceipt),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: _search,
-                      onChanged: (_) => setState(() {}),
-                      onSubmitted: (value) {
-                        final text = value.trim();
-                        if (text.isEmpty) return;
-                        // USB scanners often type a code then Enter.
-                        if (!text.contains(' ')) {
-                          _sellByCode(text);
-                          _search.clear();
-                          setState(() {});
-                        }
-                      },
-                      decoration: InputDecoration(
-                        hintText: s.isSi
-                            ? 'සොයන්න හෝ කේතය ස්කෑන්/ටයිප් කරන්න'
-                            : 'Search, or scan/type a barcode',
-                        prefixIcon: const Icon(
-                          Icons.search_rounded,
-                          color: AppTheme.muted,
-                        ),
-                        suffixIcon: query.isEmpty
-                            ? IconButton(
-                                tooltip: s.scanWithWebcam,
-                                onPressed: _scanWithWebcam,
-                                icon: const Icon(Icons.qr_code_scanner_rounded),
-                              )
-                            : IconButton(
-                                tooltip: s.clearCart,
-                                onPressed: () => setState(_search.clear),
-                                icon: const Icon(Icons.close_rounded),
-                              ),
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        children: [
-                          for (final category in categories)
-                            Padding(
-                              padding: const EdgeInsets.only(right: 8),
-                              child: ChoiceChip(
-                                showCheckmark: false,
-                                avatar: Icon(
-                                  _categoryIcon(category),
-                                  size: 18,
-                                  color: _category == category
-                                      ? Colors.white
-                                      : AppTheme.muted,
-                                ),
-                                label: Text(_categoryLabel(category, s)),
-                                selected: _category == category,
-                                selectedColor: AppTheme.berry,
-                                backgroundColor: Colors.white,
-                                labelStyle: TextStyle(
-                                  color: _category == category
-                                      ? Colors.white
-                                      : AppTheme.ink,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                                side: BorderSide(
-                                  color: _category == category
-                                      ? AppTheme.berry
-                                      : AppTheme.border,
-                                ),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 10,
-                                ),
-                                onSelected: (_) =>
-                                    setState(() => _category = category),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 20),
                     Row(
                       children: [
                         Expanded(
                           child: Text(
-                            _categoryLabel(_category, s),
-                            style: const TextStyle(
-                              fontSize: 17,
-                              fontWeight: FontWeight.w700,
+                            s.isSi ? 'නව ඇණවුමක්' : 'New sale',
+                            style: Theme.of(context).textTheme.headlineSmall,
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: _checkingOut ? null : _showLastReceipt,
+                          icon: const Icon(
+                            Icons.receipt_long_outlined,
+                            size: 19,
+                          ),
+                          label: Text(s.lastReceipt),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _search,
+                            onChanged: (_) => setState(() {}),
+                            textInputAction: TextInputAction.search,
+                            onSubmitted: (value) {
+                              final text = value.trim();
+                              if (text.isEmpty || text.contains(' ')) return;
+                              _edit((_) => _sellByCode(text));
+                            },
+                            decoration: InputDecoration(
+                              hintText: compact
+                                  ? (s.isSi ? 'භාණ්ඩ සොයන්න' : 'Search items')
+                                  : (s.isSi
+                                        ? 'භාණ්ඩ සොයන්න හෝ කේතය ඇතුළත් කරන්න'
+                                        : 'Search items or enter a barcode'),
+                              prefixIcon: const Icon(
+                                Icons.search_rounded,
+                                color: AppTheme.muted,
+                              ),
+                              suffixIcon: query.isEmpty
+                                  ? null
+                                  : IconButton(
+                                      tooltip: s.isSi
+                                          ? 'සෙවීම මකන්න'
+                                          : 'Clear search',
+                                      onPressed: () => setState(_search.clear),
+                                      icon: const Icon(Icons.close_rounded),
+                                    ),
                             ),
                           ),
                         ),
-                        Text(
-                          '${filtered.length} ${s.isSi ? 'අයිතම' : 'products'}',
-                          style: const TextStyle(
-                            color: AppTheme.muted,
-                            fontSize: 13,
+                        const SizedBox(width: 10),
+                        FilledButton.tonalIcon(
+                          onPressed: _checkingOut || _loading
+                              ? null
+                              : _scanWithWebcam,
+                          icon: const Icon(Icons.qr_code_scanner_rounded),
+                          label: Text(s.isSi ? 'ස්කෑන්' : 'Scan'),
+                          style: FilledButton.styleFrom(
+                            foregroundColor: AppTheme.berry,
+                            backgroundColor: AppTheme.berry.withValues(
+                              alpha: .09,
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 14),
+                            minimumSize: const Size(48, 54),
                           ),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 14),
+                    const SizedBox(height: 10),
+                    if (compact)
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(spacing: 8, children: chips),
+                      )
+                    else
+                      Wrap(spacing: 8, children: chips),
+                    const SizedBox(height: 12),
                   ],
                 ),
               ),
@@ -627,14 +787,40 @@ class _SellScreenState extends State<SellScreen> {
                     crossAxisCount: columns,
                     crossAxisSpacing: 12,
                     mainAxisSpacing: 12,
-                    mainAxisExtent: 252 + ((textScale - 1).clamp(0, 3) * 110),
+                    mainAxisExtent:
+                        (compact ? 212 : 232) +
+                        ((textScale - 1).clamp(0, 3) * 150),
                   ),
                   itemCount: filtered.length,
-                  itemBuilder: (_, i) => ProductTile(
-                    product: filtered[i],
-                    pack: packs[filtered[i].id],
-                    onTap: () => _onProduct(filtered[i]),
-                  ),
+                  itemBuilder: (_, i) {
+                    final p = filtered[i];
+                    final options = _options[p.id] ?? [];
+                    final choices = options.where(
+                      (o) => o.remaining(reserved) != 0,
+                    );
+                    final single = options.singleOrNull;
+                    final remaining = single?.remaining(reserved);
+                    final pack = packs[p.id];
+                    final hasPrice = pack != null && pack.sellingPriceCents > 0;
+                    return ProductTile(
+                      product: p,
+                      pack: hasPrice ? pack : null,
+                      inCart: quantities[p.id] ?? 0,
+                      unavailable: choices.isEmpty || !hasPrice,
+                      stockLabel: options.isEmpty
+                          ? (s.isSi ? 'රසයක් එක් කරන්න' : 'Add a flavour')
+                          : single != null && remaining != null
+                          ? _stockLabel(single, remaining, s)
+                          : choices.isEmpty
+                          ? (s.isSi ? 'තොග අවසන්' : 'Sold out')
+                          : options.every((o) => o.flavour != null)
+                          ? s.pickFlavour
+                          : options.length > 1
+                          ? (s.isSi ? 'විකල්ප තෝරන්න' : 'Choose option')
+                          : (s.isSi ? 'ඇත' : 'Available'),
+                      onTap: () => _edit((_) => _onProduct(p)),
+                    );
+                  },
                 ),
               ),
           ],
@@ -646,16 +832,12 @@ class _SellScreenState extends State<SellScreen> {
 
 String _categoryLabel(String category, AppStrings s) => switch (category) {
   'all' => s.isSi ? 'සියලු අයිතම' : 'All items',
-  'ice_cream' => s.isSi ? 'අයිස්ක්‍රීම්' : 'Ice cream',
-  'juice' => s.isSi ? 'බීම' : 'Drinks',
-  'toffee' => s.isSi ? 'රසකැවිලි' : 'Sweets',
-  'short_eat' => s.isSi ? 'කෙටි කෑම' : 'Snacks',
-  _ => category.replaceAll('_', ' '),
+  _ => s.categoryName(category),
 };
 IconData _categoryIcon(String category) => switch (category) {
   'all' => Icons.grid_view_rounded,
   'ice_cream' => Icons.icecream_outlined,
-  'juice' => Icons.local_drink_outlined,
+  'juice' || 'drinks' => Icons.local_drink_outlined,
   'toffee' => Icons.cookie_outlined,
   'short_eat' => Icons.bakery_dining_outlined,
   _ => Icons.shopping_bag_outlined,
@@ -666,11 +848,15 @@ class _OrderPanel extends StatelessWidget {
   final bool busy;
   final VoidCallback onCheckout;
   final VoidCallback onClearCart;
+  final void Function(CartItem, int) onChange;
+  final bool inSheet;
   const _OrderPanel({
     required this.flavours,
     required this.busy,
     required this.onCheckout,
     required this.onClearCart,
+    required this.onChange,
+    this.inSheet = false,
   });
 
   @override
@@ -703,6 +889,12 @@ class _OrderPanel extends StatelessWidget {
           ),
         ),
         const Divider(height: 1, color: AppTheme.border),
+        if (inSheet && app.lastError?.isNotEmpty == true)
+          _Notice(
+            text: app.lastError!,
+            error: true,
+            onClose: () => app.flashError(''),
+          ),
         Expanded(
           child: app.cart.isEmpty
               ? SingleChildScrollView(
@@ -759,6 +951,7 @@ class _OrderPanel extends StatelessWidget {
                       const Divider(color: AppTheme.border, height: 1),
                   itemBuilder: (_, index) {
                     final item = app.cart[index];
+                    final variant = item.variant;
                     String? flavour;
                     if (item.flavourProductIds.isNotEmpty) {
                       final id = item.flavourProductIds.first;
@@ -807,8 +1000,15 @@ class _OrderPanel extends StatelessWidget {
                                     ),
                                     const SizedBox(height: 3),
                                     Text(
-                                      flavour ??
-                                          Money(item.unitPriceCents).lkrLabel,
+                                      [
+                                        if (variant != null)
+                                          s.productName(
+                                            variant.nameSi,
+                                            variant.nameEn,
+                                          ),
+                                        ?flavour,
+                                        Money(item.unitPriceCents).lkrLabel,
+                                      ].join(' · '),
                                       style: const TextStyle(
                                         color: AppTheme.muted,
                                         fontSize: 12,
@@ -831,10 +1031,7 @@ class _OrderPanel extends StatelessWidget {
                                     : 'Decrease quantity',
                                 onPressed: busy
                                     ? null
-                                    : () => app.updateCartQuantity(
-                                        item,
-                                        item.quantity - 1,
-                                      ),
+                                    : () => onChange(item, -1),
                               ),
                               Padding(
                                 padding: const EdgeInsets.symmetric(
@@ -854,10 +1051,7 @@ class _OrderPanel extends StatelessWidget {
                                     : 'Increase quantity',
                                 onPressed: busy
                                     ? null
-                                    : () => app.updateCartQuantity(
-                                        item,
-                                        item.quantity + 1,
-                                      ),
+                                    : () => onChange(item, 1),
                               ),
                               const SizedBox(width: 8),
                               Expanded(
@@ -916,13 +1110,10 @@ class _OrderPanel extends StatelessWidget {
                 const SizedBox(height: 16),
                 FilledButton.icon(
                   onPressed: app.cart.isEmpty || busy ? null : onCheckout,
-                  icon: busy
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.payments_outlined, size: 20),
+                  icon: Icon(
+                    busy ? Icons.hourglass_top : Icons.payments_outlined,
+                    size: 20,
+                  ),
                   label: Text(s.pay),
                 ),
               ],
@@ -951,7 +1142,7 @@ class _QuantityButton extends StatelessWidget {
     style: IconButton.styleFrom(
       backgroundColor: AppTheme.background,
       foregroundColor: AppTheme.ink,
-      minimumSize: const Size(40, 40),
+      minimumSize: const Size(46, 46),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
     ),
   );
@@ -982,11 +1173,16 @@ class _Notice extends StatelessWidget {
         ),
         const SizedBox(width: 10),
         Expanded(
-          child: Text(
-            text,
-            style: TextStyle(
-              fontSize: 13,
-              color: error ? AppTheme.berry : AppTheme.mint,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 78),
+            child: SingleChildScrollView(
+              child: Text(
+                text,
+                style: TextStyle(
+                  fontSize: 14,
+                  color: error ? AppTheme.berry : AppTheme.mint,
+                ),
+              ),
             ),
           ),
         ),
@@ -1017,10 +1213,9 @@ class _PayDialogState extends State<_PayDialog> {
     super.dispose();
   }
 
-  void _setExact() {
-    tenderCtrl.text = (widget.total.cents / 100).toStringAsFixed(
-      widget.total.cents % 100 == 0 ? 0 : 2,
-    );
+  void _setCash(Money amount) {
+    tenderCtrl.text = amount.changeRupees;
+    FocusScope.of(context).unfocus();
     setState(() {});
   }
 
@@ -1033,7 +1228,8 @@ class _PayDialogState extends State<_PayDialog> {
     final sufficient = validAmount && tendered >= widget.total.cents;
     final change = sufficient ? tendered - widget.total.cents : 0;
     return AlertDialog(
-      title: Text(s.paymentTitle(widget.total.lkrLabel)),
+      title: Text(s.takeCash),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       content: SizedBox(
         width: 380,
         child: SingleChildScrollView(
@@ -1057,7 +1253,7 @@ class _PayDialogState extends State<_PayDialog> {
               const SizedBox(height: 18),
               TextField(
                 controller: tenderCtrl,
-                autofocus: true,
+                autofocus: MediaQuery.sizeOf(context).width >= 650,
                 keyboardType: const TextInputType.numberWithOptions(
                   decimal: true,
                 ),
@@ -1065,6 +1261,7 @@ class _PayDialogState extends State<_PayDialog> {
                 decoration: InputDecoration(
                   labelText: s.tendered,
                   prefixText: '${s.rs} ',
+                  errorMaxLines: 2,
                   errorText: _submitted && !sufficient
                       ? (s.isSi
                             ? 'ප්‍රමාණවත් මුදලක් ඇතුල් කරන්න'
@@ -1073,12 +1270,25 @@ class _PayDialogState extends State<_PayDialog> {
                 ),
               ),
               const SizedBox(height: 10),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: OutlinedButton(
-                  onPressed: _setExact,
-                  child: Text(s.exactAmount),
-                ),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  OutlinedButton(
+                    onPressed: () => _setCash(widget.total),
+                    child: Text(s.exactAmount),
+                  ),
+                  for (final note in const [
+                    100,
+                    500,
+                    1000,
+                    5000,
+                  ].where((n) => n * 100 > widget.total.cents).take(2))
+                    OutlinedButton(
+                      onPressed: () => _setCash(Money.lkr(note)),
+                      child: Text('${s.rs} $note'),
+                    ),
+                ],
               ),
               const SizedBox(height: 18),
               Container(
@@ -1120,7 +1330,7 @@ class _PayDialogState extends State<_PayDialog> {
           onPressed: () {
             setState(() => _submitted = true);
             if (!sufficient) return;
-            Navigator.pop(context, {'tendered': tendered});
+            Navigator.pop(context, tendered);
           },
           child: Text(s.takeCash),
         ),
@@ -1149,7 +1359,7 @@ class _SaleCompleteDialog extends StatelessWidget {
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 380),
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(22, 22, 22, 16),
           child: Column(
             mainAxisSize: MainAxisSize.min,

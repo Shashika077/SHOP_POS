@@ -28,12 +28,46 @@ class AppStrings {
   String get navHome => isSi ? 'මුල' : 'Home';
   String get navSell => isSi ? 'විකුණුම්' : 'Sell';
   String get navStock => isSi ? 'තොගය' : 'Stock';
-  String get navProducts => isSi ? 'භාණ්ඩ' : 'Products';
+  String get navProducts => isSi ? 'භාණ්ඩ' : 'Items';
   String get navReports => isSi ? 'වාර්තා' : 'Reports';
   String get navSettings => isSi ? 'සැකසුම්' : 'More';
 
   String get stockItems => isSi ? 'තොග අයිතම' : 'Stock items';
-  String get sellableProducts => isSi ? 'විකුණුම් භාණ්ඩ' : 'Sellable products';
+  String get sellableProducts => isSi ? 'විකුණුම් භාණ්ඩ' : 'Selling items';
+  String get newSellingItem => isSi ? 'නව විකුණුම් භාණ්ඩයක්' : 'New selling item';
+  String get newStockItem => isSi ? 'නව තොග අයිතමයක්' : 'New stock item';
+  String get chooseStock => isSi ? 'තොගයෙන් තෝරන්න' : 'Choose from stock';
+  String get perSale => isSi ? 'එකක් විකිණීමට අවශ්‍ය දේ' : 'Stock used for one sale';
+  String get selectStockFirst => isSi
+      ? 'අවම වශයෙන් එක් තොග අයිතමයක් තෝරන්න.'
+      : 'Choose at least one stock item.';
+  String get itemName => isSi ? 'භාණ්ඩයේ නම' : 'Item name';
+  String get checkPrice => isSi
+      ? 'නිවැරදි මිලක් ඇතුළත් කරන්න.'
+      : 'Enter a price greater than zero, with up to two decimal places.';
+  String get chooseAtSale => isSi ? 'විකුණන විට රසය තෝරන්න' : 'Choose flavour at sale';
+  String get needsRecipe => isSi ? 'අවශ්‍ය දේ තෝරන්න' : 'Needs a recipe';
+  String get inactive => isSi ? 'අක්‍රියයි' : 'Inactive';
+  String get searchStock => isSi ? 'තොග අයිතම සොයන්න' : 'Search stock items';
+  String get tryAgain => isSi ? 'නැවත උත්සාහ කරන්න' : 'Try again';
+  String canMake(int qty) => isSi ? '$qty ක් සෑදිය හැක' : 'Can make $qty';
+  String stockAvailable(String amount) =>
+      isSi ? '$amount ඇත' : '$amount available';
+
+  String categoryName(String key) => switch (key) {
+    'ice_cream' => isSi ? 'අයිස්ක්‍රීම්' : 'Ice cream',
+    'juice' => isSi ? 'යුෂ' : 'Juice',
+    'toffee' => isSi ? 'රසකැවිලි' : 'Sweets',
+    'short_eat' => isSi ? 'කෙටි කෑම' : 'Snacks',
+    'drinks' => isSi ? 'බීම' : 'Drinks',
+    'toppings' => isSi ? 'සැරසිලි' : 'Toppings',
+    'packaging' => isSi ? 'ඇසුරුම්' : 'Packaging',
+    'fruit' => isSi ? 'පලතුරු' : 'Fruit',
+    'dairy' => isSi ? 'කිරි නිෂ්පාදන' : 'Dairy',
+    'ingredient' => isSi ? 'අමුද්‍රව්‍ය' : 'Ingredients',
+    'other' => isSi ? 'වෙනත්' : 'Other',
+    _ => key.replaceAll('_', ' '),
+  };
   String get recipe => isSi ? 'වට්ටෝරුව' : 'Recipe';
   String get variants => isSi ? 'විකල්ප' : 'Variants';
   String get pickVariant => isSi ? 'විකල්පය තෝරන්න' : 'Pick variant';

@@ -2,22 +2,62 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../app_state.dart';
-import '../../core/stock_math.dart';
 import '../../data/db/app_database.dart';
+import '../../l10n/app_strings.dart';
+import '../../services/auth_service.dart';
 import '../theme/app_theme.dart';
+import '../widgets/pack_quantity_fields.dart';
+import '../widgets/receive_stock_dialog.dart';
+import '../widgets/stock_picker.dart';
 import '../widgets/workspace_widgets.dart';
+import 'inventory/item_editor.dart';
+import 'receive_screen.dart';
 
 class StockScreen extends StatefulWidget {
-  const StockScreen({super.key});
+  const StockScreen({
+    super.key,
+    this.onAddItem,
+    this.onEditItem,
+    this.onOpenReceive,
+  });
+  final Future<void> Function()? onAddItem;
+  final Future<void> Function(Product)? onEditItem;
+  final Future<void> Function()? onOpenReceive;
 
   @override
   State<StockScreen> createState() => _StockScreenState();
 }
 
+enum _Filter { active, low, empty, inactive }
+
+class _StockRow {
+  const _StockRow(this.product, this.onHand, this.available);
+  final Product product;
+  final int onHand;
+  final int available;
+
+  int get priority => available <= 0
+      ? 0
+      : available <= product.reorderLevel
+      ? 1
+      : 2;
+
+  bool matches(_Filter filter) {
+    if (filter == _Filter.inactive) return !product.isActive;
+    if (!product.isActive) return false;
+    return switch (filter) {
+      _Filter.low => priority == 1,
+      _Filter.empty => priority == 0,
+      _ => true,
+    };
+  }
+}
+
 class _StockScreenState extends State<StockScreen> {
-  List<(Product, int)> rows = [];
-  String query = '';
-  bool loading = true;
+  List<_StockRow> _rows = [];
+  final _search = TextEditingController();
+  _Filter _filter = _Filter.active;
+  bool _loading = true;
 
   @override
   void initState() {
@@ -25,524 +65,571 @@ class _StockScreenState extends State<StockScreen> {
     _load();
   }
 
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
   Future<void> _load() async {
-    final db = context.read<AppState>().db;
-    final products = await db.select(db.products).get();
-    final bals = await db.select(db.stockBalances).get();
-    final map = {for (final b in bals) b.productId: b.quantity};
-    if (!mounted) return;
-    final list = products
-        .where(
-          (p) =>
-              p.category != 'ice_cream' ||
-              p.stockUnit == 'g' ||
-              !p.isSellable,
-        )
-        .map((p) => (p, map[p.id] ?? 0))
+    final app = context.read<AppState>();
+    final items = (await app.inventory.listStockItems(activeOnly: false))
+        .where((p) => p.shopId == app.session?.shop.id)
         .toList();
-    list.sort((a, b) {
-      final pa = StockMath.restockPriority(a.$2, a.$1.stockUnit);
-      final pb = StockMath.restockPriority(b.$2, b.$1.stockUnit);
-      if (pa != pb) return pa.compareTo(pb);
-      return a.$1.nameEn.compareTo(b.$1.nameEn);
-    });
+    final balances = await app.db.select(app.db.stockBalances).get();
+    final onHand = {for (final b in balances) b.productId: b.quantity};
+    final available = await app.inventory.availableQuantities(
+      items.map((p) => p.id),
+    );
+    final rows =
+        [
+          for (final p in items)
+            _StockRow(p, onHand[p.id] ?? 0, available[p.id] ?? 0),
+        ]..sort((a, b) {
+          final priority = a.priority.compareTo(b.priority);
+          if (priority != 0) return priority;
+          return a.product.nameEn.toLowerCase().compareTo(
+            b.product.nameEn.toLowerCase(),
+          );
+        });
+    if (!mounted) return;
     setState(() {
-      loading = false;
-      rows = list;
+      _loading = false;
+      _rows = rows;
+      if (_filter == _Filter.inactive &&
+          rows.every((r) => r.product.isActive)) {
+        _filter = _Filter.active;
+      }
     });
   }
 
-  Future<void> _receiveDelivery(Product p) async {
-    final app = context.read<AppState>();
-    final s = app.s;
-    if (app.session?.isOwner != true) return;
-    final packs = await (app.db.select(app.db.packs)
-          ..where((row) => row.productId.equals(p.id)))
-        .get();
-    if (packs.isEmpty) {
-      app.flashError(s.isSi ? 'පැකට් නැත' : 'No pack set for this item');
+  Future<void> _after(
+    Future<void> Function() action, {
+    bool reset = false,
+  }) async {
+    await action();
+    if (!mounted) return;
+    if (reset) {
+      _filter = _Filter.active;
+      _search.clear();
+    }
+    await _load();
+  }
+
+  Future<void> _addStockItem() async {
+    if (widget.onAddItem != null) {
+      await _after(widget.onAddItem!, reset: true);
       return;
     }
-    final pack = packs.first;
-    final qtyCtrl = TextEditingController(text: '1');
-    final packsEntered = await showDialog<int>(
-      context: context,
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setLocal) {
-            final n = int.tryParse(qtyCtrl.text.trim()) ?? 0;
-            final incoming = n > 0
-                ? StockMath.packsToBase(n, pack.unitsPerPack)
-                : 0;
-            final unit = s.unitWord(p.stockUnit);
-            return AlertDialog(
-              title: Text(s.productName(p.nameSi, p.nameEn)),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(s.tapToReceive, style: const TextStyle(color: AppTheme.muted)),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: qtyCtrl,
-                    autofocus: true,
-                    keyboardType: TextInputType.number,
-                    onChanged: (_) => setLocal(() {}),
-                    decoration: InputDecoration(labelText: s.packQty),
-                  ),
-                  const SizedBox(height: 14),
-                  if (n > 0)
-                    Text(
-                      s.receivePlainWords(
-                        packs: n,
-                        unitsPerPack: pack.unitsPerPack,
-                        incoming: incoming,
-                        unitWord: unit,
-                      ),
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w700,
-                        fontSize: 15,
-                        height: 1.4,
-                      ),
-                    ),
-                ],
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  child: Text(s.cancel),
-                ),
-                FilledButton(
-                  onPressed: n > 0 ? () => Navigator.pop(ctx, n) : null,
-                  child: Text(s.confirmReceive),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
-    if (packsEntered == null) return;
-    try {
-      final line = await app.stock.previewReceive(
-        pack: pack,
-        packsEntered: packsEntered,
-      );
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text(s.confirmReceive),
-          content: Text(
-            s.receivePreview(
-              packs: line.packsEntered,
-              unitsPerPack: line.pack.unitsPerPack,
-              oldBal: line.oldBalance,
-              incoming: line.baseQty,
-              newBal: line.newBalance,
-              unitWord: s.unitWord(p.stockUnit),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: Text(s.cancel),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: Text(s.save),
-            ),
-          ],
-        ),
-      );
-      if (ok != true) return;
-      await app.stock.confirmReceive(session: app.session!, lines: [line]);
-      app.flashOk(s.stockAdded(line.baseQty, p.stockUnit));
-      await _load();
-    } catch (e) {
-      app.flashError(e.toString());
-    }
+    await _after(() async {
+      await editItem(context, stock: true);
+    }, reset: true);
   }
 
-  Future<void> _count(Product p, int expected) async {
+  Future<void> _editStockItem(Product product) async {
+    if (widget.onEditItem != null) {
+      await _after(() => widget.onEditItem!(product));
+      return;
+    }
+    await _after(() async {
+      await editItem(context, existing: product);
+    });
+  }
+
+  Future<void> _openDelivery() async {
+    if (widget.onOpenReceive != null) {
+      await _after(widget.onOpenReceive!);
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const ReceiveScreen()),
+    );
+    if (mounted) await _load();
+  }
+
+  Future<void> _restock(Product product) async {
+    if (await receiveStock(context, product) && mounted) await _load();
+  }
+
+  Future<void> _preparedWaste() async {
     final app = context.read<AppState>();
     final s = app.s;
-    final ctrl = TextEditingController(text: '$expected');
-    final measured = await showDialog<int>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(s.countTitle(s.productName(p.nameSi, p.nameEn))),
-        content: TextField(
-          controller: ctrl,
-          keyboardType: TextInputType.number,
-          decoration: InputDecoration(labelText: s.measuredLabel(p.stockUnit)),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(s.cancel),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, int.tryParse(ctrl.text.trim())),
-            child: Text(s.save),
-          ),
+    final products = await app.inventory.listSellables();
+    if (!mounted) return;
+    final product = await pickInventoryEntry<Product>(
+      context,
+      title: s.sellableItems,
+      entries: products
+          .where((p) => p.shopId == app.session?.shop.id && p.trackStock)
+          .toList(),
+      productOf: (item) => item,
+    );
+    if (!mounted || product == null) return;
+    String? flavourId;
+    if (await app.inventory.usesLegacyScoops(product)) {
+      if (!mounted) return;
+      final flavour = await pickInventoryEntry<Product>(
+        context,
+        title: s.pickFlavour,
+        entries: [
+          for (final row in _rows)
+            if (row.product.isActive &&
+                !row.product.isSellable &&
+                row.product.baseUnit == 'g' &&
+                row.product.category == 'ice_cream')
+              row.product,
         ],
-      ),
-    );
-    if (measured == null) return;
-    try {
-      final c = await app.stock.recordCount(
-        session: app.session!,
-        productId: p.id,
-        measuredQty: measured,
-        shiftId: app.openShift?.id,
+        productOf: (item) => item,
       );
-      app.flashOk(
-        s.countResult(c.expectedQty, c.measuredQty, c.varianceQty, p.stockUnit),
-      );
-      await _load();
-    } catch (e) {
-      app.flashError(e.toString());
+      if (flavour == null) return;
+      flavourId = flavour.id;
     }
+    if (mounted) await _record(product, prepared: true, flavourId: flavourId);
   }
 
-  Future<void> _addStock(Product p) async {
+  /// A physical count is an audit entry. Waste deducts stock immediately.
+  Future<void> _record(
+    Product product, {
+    int? count,
+    bool prepared = false,
+    String? flavourId,
+  }) async {
     final app = context.read<AppState>();
     final s = app.s;
-    final ctrl = TextEditingController();
-    final qty = await showDialog<int>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('${s.addStock}\n${s.productName(p.nameSi, p.nameEn)}'),
-        content: TextField(
-          controller: ctrl,
-          keyboardType: TextInputType.number,
-          decoration: InputDecoration(labelText: s.qtyLabel(p.stockUnit)),
-          autofocus: true,
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(s.cancel),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, int.tryParse(ctrl.text.trim())),
-            child: Text(s.save),
-          ),
-        ],
-      ),
-    );
-    if (qty == null) return;
-    try {
-      await app.catalog.addStock(
-        session: app.session!,
-        productId: p.id,
-        qty: qty,
-      );
-      app.flashOk(s.stockAdded(qty, p.stockUnit));
-      await _load();
-    } catch (e) {
-      app.flashError(e.toString());
-    }
-  }
-
-  Future<void> _waste(Product p) async {
-    final app = context.read<AppState>();
-    final s = app.s;
-    if (app.openShift == null) {
+    final si = s.isSi;
+    final shiftId = app.openShift?.id;
+    if (count == null && shiftId == null) {
       app.flashError(s.shiftRequired);
       return;
     }
-    final ctrl = TextEditingController(text: '1');
+    final name = s.productName(product.nameSi, product.nameEn);
+    final unit = prepared
+        ? (si ? 'කොටස්' : 'servings')
+        : s.unitWord(product.baseUnit);
+    var amount = count ?? 1;
     var reason = 'extra_usage';
     final reasons = {
-      'extra_usage': s.isSi ? 'අමතර භාවිතය' : 'Extra usage',
-      'dropped': s.isSi ? 'වැටුණා' : 'Dropped',
-      'damaged': s.isSi ? 'හානි' : 'Damaged',
-      'expired': s.isSi ? 'කල් ඉකුත්' : 'Expired',
-      'internal': s.isSi ? 'අභ්‍යන්තර' : 'Internal / prepared waste',
+      'extra_usage': s.reasonExtraUsage,
+      'dropped': s.reasonDropped,
+      'damaged': s.reasonDamaged,
+      if (!prepared) 'expired': s.reasonExpired,
+      'internal': s.reasonInternal,
     };
-    final result = await showDialog<(int, String)>(
+    final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setLocal) => AlertDialog(
-          title: Text(s.wasteTitle(s.productName(p.nameSi, p.nameEn))),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: ctrl,
-                keyboardType: TextInputType.number,
-                decoration: InputDecoration(
-                  labelText: s.qtyLabel(p.baseUnit.isNotEmpty ? p.baseUnit : p.stockUnit),
-                ),
-              ),
-              const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                // ignore: deprecated_member_use
-                value: reason,
-                decoration: InputDecoration(
-                  labelText: s.isSi ? 'හේතුව' : 'Reason',
-                ),
-                items: [
-                  for (final e in reasons.entries)
-                    DropdownMenuItem(value: e.key, child: Text(e.value)),
+        builder: (ctx, update) {
+          final valid = amount >= (count == null ? 1 : 0);
+          return AlertDialog(
+            scrollable: true,
+            insetPadding: const EdgeInsets.all(12),
+            title: Text(
+              count == null ? s.wasteTitle(name) : s.countTitle(name),
+            ),
+            content: SizedBox(
+              width: 390,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (count != null)
+                    Text(
+                      si
+                          ? 'මෙය ගණන් කිරීමක් පමණි. තොගය වෙනස් නොවේ.'
+                          : 'This records a count. Your stock stays the same.',
+                    )
+                  else if (prepared)
+                    Text(
+                      si
+                          ? 'එක් කොටසකට අවශ්‍ය සියලු ද්‍රව්‍ය තොගයෙන් අඩු වේ.'
+                          : 'This deducts the ingredients for each serving.',
+                    ),
+                  const SizedBox(height: 14),
+                  TextFormField(
+                    initialValue: '${count ?? 1}',
+                    keyboardType: TextInputType.number,
+                    decoration: InputDecoration(
+                      labelText: count == null
+                          ? s.qtyLabel(unit)
+                          : s.measuredLabel(unit),
+                      errorText: valid
+                          ? null
+                          : (si
+                                ? 'නිවැරදි ප්‍රමාණයක් ඇතුළත් කරන්න'
+                                : 'Enter a whole quantity'),
+                    ),
+                    onChanged: (value) => update(() {
+                      amount = value.trim() == '0'
+                          ? 0
+                          : parseStockAmount(value, 'piece') ?? -1;
+                    }),
+                  ),
+                  if (count == null) ...[
+                    const SizedBox(height: 14),
+                    DropdownButtonFormField<String>(
+                      initialValue: reason,
+                      isExpanded: true,
+                      decoration: InputDecoration(
+                        labelText: si ? 'හේතුව' : 'Reason',
+                      ),
+                      items: [
+                        for (final e in reasons.entries)
+                          DropdownMenuItem(value: e.key, child: Text(e.value)),
+                      ],
+                      onChanged: (value) =>
+                          update(() => reason = value ?? reason),
+                    ),
+                  ],
                 ],
-                onChanged: (v) => setLocal(() => reason = v ?? reason),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(s.cancel),
+              ),
+              FilledButton(
+                onPressed: valid ? () => Navigator.pop(ctx, true) : null,
+                child: Text(
+                  count == null
+                      ? (si ? 'තොගයෙන් අඩු කරන්න' : 'Deduct stock')
+                      : s.save,
+                ),
               ),
             ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text(s.cancel),
-            ),
-            FilledButton(
-              onPressed: () {
-                final q = int.tryParse(ctrl.text.trim());
-                if (q == null) return;
-                Navigator.pop(ctx, (q, reason));
-              },
-              child: Text(s.save),
-            ),
-          ],
-        ),
+          );
+        },
       ),
     );
-    if (result == null) return;
+    if (confirmed != true || !mounted) return;
     try {
-      final recipe = await app.inventory.resolveRecipe(
-        product: p,
-        allowEmpty: true,
-      );
-      if (p.isSellable && recipe.isNotEmpty) {
-        await app.stock.recordRecipeUsage(
+      if (count != null) {
+        final saved = await app.stock.recordCount(
           session: app.session!,
-          sellableProductId: p.id,
-          servings: result.$1,
-          shiftId: app.openShift!.id,
-          reason: result.$2,
+          productId: product.id,
+          measuredQty: amount,
+          shiftId: shiftId,
+        );
+        app.flashOk(
+          s.countResult(
+            saved.expectedQty,
+            saved.measuredQty,
+            saved.varianceQty,
+            unit,
+          ),
         );
       } else {
-        await app.stock.recordWaste(
-          session: app.session!,
-          productId: p.id,
-          qty: result.$1,
-          shiftId: app.openShift!.id,
-          reason: result.$2,
-          note: reasons[result.$2],
-        );
+        if (prepared) {
+          await app.stock.recordRecipeUsage(
+            session: app.session!,
+            sellableProductId: product.id,
+            servings: amount,
+            shiftId: shiftId!,
+            reason: reason,
+            flavourProductId: flavourId,
+          );
+        } else {
+          await app.stock.recordWaste(
+            session: app.session!,
+            productId: product.id,
+            qty: amount,
+            shiftId: shiftId!,
+            reason: reason,
+            note: reasons[reason],
+          );
+        }
+        app.flashOk(s.wasteOk(amount, unit));
       }
-      app.flashOk(s.wasteOk(result.$1, p.baseUnit.isNotEmpty ? p.baseUnit : p.stockUnit));
-      await _load();
+      if (mounted) await _load();
     } catch (e) {
-      app.flashError(e.toString());
+      app.flashError(e is AuthException && si ? e.messageSi : e.toString());
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
+    final owner = app.session?.isOwner == true;
     final s = app.s;
-    final visible = rows
-        .where(
-          (row) => '${row.$1.nameSi} ${row.$1.nameEn} ${row.$1.sku}'
-              .toLowerCase()
-              .contains(query.toLowerCase()),
-        )
-        .toList();
+    final si = s.isSi;
+    final query = _search.text.trim().toLowerCase();
+    final visible = _rows.where((row) {
+      final p = row.product;
+      return row.matches(_filter) &&
+          '${p.nameSi} ${p.nameEn} ${p.sku}'.toLowerCase().contains(query);
+    }).toList();
+    final labels = {
+      _Filter.active: si ? 'සියල්ල' : 'All',
+      _Filter.low: s.lowStock,
+      _Filter.empty: si ? 'තොග අවසන්' : 'Out of stock',
+      if (_rows.any((r) => !r.product.isActive)) _Filter.inactive: s.inactive,
+    };
+    final header = WorkspaceHeading(
+      title: s.inventoryDashboard,
+      subtitle: si
+          ? 'මෙහි අයිස්ක්‍රීම් ටැංකි, කෝන්, ටිෂූ වැනි තොගය එක් කරන්න. පසුව Manage items වෙතින් විකුණුම් අයිතම සාදන්න.'
+          : 'Add tanks, cones, tissues and other stock here. Then create selling items under Manage items.',
+      action: owner
+          ? FilledButton.icon(
+              onPressed: _addStockItem,
+              icon: const Icon(Icons.add_rounded),
+              label: Text(s.newStockItem),
+            )
+          : null,
+    );
+    final search = TextField(
+      controller: _search,
+      onChanged: (_) => setState(() {}),
+      decoration: InputDecoration(
+        prefixIcon: const Icon(Icons.search_rounded),
+        hintText: s.searchStock,
+        suffixIcon: query.isEmpty
+            ? null
+            : IconButton(
+                onPressed: () => setState(_search.clear),
+                tooltip: s.clearCart,
+                icon: const Icon(Icons.close),
+              ),
+      ),
+    );
+    final tools = PopupMenuButton<String>(
+      tooltip: si ? 'තවත්' : 'More actions',
+      onSelected: (action) {
+        if (action == 'refresh') _load();
+        if (action == 'delivery') _openDelivery();
+        if (action == 'waste') _preparedWaste();
+      },
+      itemBuilder: (_) => [
+        if (owner)
+          PopupMenuItem(value: 'delivery', child: Text(s.receive)),
+        if (owner)
+          PopupMenuItem(
+            value: 'waste',
+            child: Text(
+              si ? 'සකස් කළ භාණ්ඩ අපතේ යාම' : 'Record prepared item waste',
+            ),
+          ),
+        PopupMenuItem(value: 'refresh', child: Text(s.refresh)),
+      ],
+    );
     return RefreshIndicator(
       onRefresh: _load,
-      child: ListView(
+      child: ListView.builder(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.all(24),
-        children: [
-          WorkspaceHeading(
-            title: s.stock,
-            subtitle: s.isSi
-                ? 'තොග මට්ටම් සහ ගණන් කිරීම් එකම තැනක.'
-                : 'A clear view of everything on your shelves.',
-            action: OutlinedButton.icon(
-              onPressed: _load,
-              icon: const Icon(Icons.refresh_rounded, size: 18),
-              label: Text(s.refresh),
-            ),
-          ),
-          if (app.lastError?.isNotEmpty == true)
-            WorkspaceNotice(message: app.lastError!, error: true),
-          if (app.lastSuccess?.isNotEmpty == true)
-            WorkspaceNotice(message: app.lastSuccess!),
-          TextField(
-            onChanged: (value) => setState(() => query = value),
-            decoration: InputDecoration(
-              prefixIcon: const Icon(Icons.search_rounded),
-              hintText: s.isSi ? 'භාණ්ඩ සොයන්න...' : 'Search inventory...',
-            ),
-          ),
-          const SizedBox(height: 20),
-          if (loading)
-            const Center(child: CircularProgressIndicator())
-          else if (visible.isEmpty)
-            Padding(
-              padding: const EdgeInsets.all(40),
-              child: Center(
-                child: Text(s.isSi ? 'භාණ්ඩ හමු නොවීය' : 'No matching items'),
-              ),
-            )
-          else
-            Card(
-              clipBehavior: Clip.antiAlias,
-              child: Column(
-                children: [
-                  for (var i = 0; i < visible.length; i++) ...[
-                    if (i > 0) const Divider(),
-                    _stockRow(app, visible[i].$1, visible[i].$2),
+        padding: EdgeInsets.all(
+          MediaQuery.sizeOf(context).width < 600 ? 14 : 24,
+        ),
+        itemCount: visible.isEmpty ? 2 : visible.length + 1,
+        itemBuilder: (context, index) {
+          if (index == 0) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                header,
+                if (app.lastError?.isNotEmpty == true)
+                  WorkspaceNotice(message: app.lastError!, error: true),
+                if (app.lastSuccess?.isNotEmpty == true)
+                  WorkspaceNotice(message: app.lastSuccess!),
+                Row(
+                  children: [
+                    Expanded(child: search),
+                    const SizedBox(width: 8),
+                    if (owner)
+                      IconButton.outlined(
+                        tooltip: s.receive,
+                        onPressed: _openDelivery,
+                        icon: const Icon(Icons.local_shipping_outlined),
+                      ),
+                    tools,
                   ],
-                ],
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final entry in labels.entries)
+                      Builder(
+                        builder: (_) {
+                          final selected = _filter == entry.key;
+                          final count = _rows
+                              .where((r) => r.matches(entry.key))
+                              .length;
+                          return FilterChip(
+                            selected: selected,
+                            showCheckmark: false,
+                            label: Text('${entry.value} ($count)'),
+                            labelStyle: TextStyle(
+                              fontWeight: FontWeight.w800,
+                              fontSize: 14,
+                              color: selected ? Colors.white : AppTheme.ink,
+                            ),
+                            selectedColor: AppTheme.berry,
+                            backgroundColor: Colors.white,
+                            surfaceTintColor: Colors.transparent,
+                            side: BorderSide(
+                              color: selected
+                                  ? AppTheme.berry
+                                  : const Color(0xFFB8BCC8),
+                              width: 1.5,
+                            ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 11,
+                            ),
+                            onSelected: (_) =>
+                                setState(() => _filter = entry.key),
+                          );
+                        },
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+              ],
+            );
+          }
+          if (visible.isEmpty) {
+            return Padding(
+              padding: const EdgeInsets.all(32),
+              child: Center(
+                child: _loading
+                    ? const CircularProgressIndicator()
+                    : Text(
+                        _rows.isEmpty
+                            ? s.noItemsYet
+                            : si
+                            ? 'භාණ්ඩ හමු නොවීය'
+                            : 'No matching items',
+                      ),
               ),
-            ),
-        ],
+            );
+          }
+          return _stockRow(s, visible[index - 1], owner);
+        },
       ),
     );
   }
 
-  Widget _stockRow(AppState app, Product p, int qty) {
-    final s = app.s;
-    final priority = StockMath.restockPriority(qty, p.stockUnit);
-    final statusColor = priority == 0
-        ? AppTheme.berry
-        : priority == 1
-        ? const Color(0xFFB47724)
-        : AppTheme.mint;
-    final statusLabel = priority == 0
-        ? s.soldOut
-        : priority == 1
-        ? s.needsRestock
-        : null;
-    return InkWell(
-      onTap: app.session?.isOwner == true ? () => _receiveDelivery(p) : null,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final details = Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Container(
-                  width: 42,
-                  height: 42,
-                  decoration: BoxDecoration(
-                    color: AppTheme.background,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: const Icon(
-                    Icons.inventory_2_outlined,
-                    size: 21,
-                    color: AppTheme.muted,
-                  ),
+  Widget _stockRow(AppStrings s, _StockRow row, bool owner) {
+    final p = row.product;
+    final si = s.isSi;
+    final active = p.isActive;
+    final color = !active
+        ? AppTheme.muted
+        : switch (row.priority) {
+            0 => AppTheme.berry,
+            1 => const Color(0xFF996114),
+            _ => AppTheme.mint,
+          };
+    final status = !active
+        ? s.inactive
+        : switch (row.priority) {
+            0 => si ? 'තොග අවසන්' : 'Out of stock',
+            1 => s.lowStock,
+            _ => si ? 'තොග ඇත' : 'In stock',
+          };
+    final details = Row(
+      children: [
+        StockIcon(p),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                s.productName(p.nameSi, p.nameEn),
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
                 ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+              ),
+              const SizedBox(height: 3),
+              Text(
+                status,
+                style: TextStyle(color: color, fontWeight: FontWeight.w600),
+              ),
+              if (row.onHand > row.available)
+                Text(
+                  '${s.expired} · ${stockQuantityLabel(row.onHand - row.available, p.baseUnit, si)}',
+                  style: const TextStyle(color: AppTheme.berry),
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+    final qty = Text(
+      stockQuantityLabel(row.available, p.baseUnit, si),
+      style: TextStyle(fontWeight: FontWeight.bold, color: color, fontSize: 16),
+    );
+    final actions = Wrap(
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        if (active)
+          OutlinedButton.icon(
+            onPressed: () => _restock(p),
+            icon: const Icon(Icons.add, size: 18),
+            label: Text(s.addStock),
+          )
+        else
+          OutlinedButton.icon(
+            onPressed: () => _editStockItem(p),
+            icon: const Icon(Icons.edit_outlined, size: 18),
+            label: Text(s.editItem),
+          ),
+        if (active)
+          PopupMenuButton<String>(
+            tooltip: si ? 'තවත්' : 'More',
+            onSelected: (action) {
+              if (action == 'edit') _editStockItem(p);
+              if (action == 'count') _record(p, count: row.onHand);
+              if (action == 'waste') _record(p);
+            },
+            itemBuilder: (_) => [
+              PopupMenuItem(value: 'edit', child: Text(s.editItem)),
+              PopupMenuItem(value: 'count', child: Text(s.countStock)),
+              PopupMenuItem(
+                value: 'waste',
+                child: Text(si ? 'අපතේ යාම' : 'Record waste'),
+              ),
+            ],
+          ),
+      ],
+    );
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: LayoutBuilder(
+            builder: (_, constraints) {
+              final narrow = constraints.maxWidth < 630;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
                     children: [
-                      Text(
-                        s.productName(p.nameSi, p.nameEn),
-                        style: const TextStyle(fontWeight: FontWeight.w700),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        statusLabel ?? (s.isSi ? p.nameEn : p.nameSi),
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: statusLabel != null
-                              ? statusColor
-                              : AppTheme.muted,
-                          fontWeight: statusLabel != null
-                              ? FontWeight.w700
-                              : FontWeight.w400,
+                      Expanded(child: details),
+                      const SizedBox(width: 12),
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: constraints.maxWidth * .35,
                         ),
+                        child: qty,
                       ),
-                      if (app.session?.isOwner == true) ...[
-                        const SizedBox(height: 4),
-                        Text(
-                          s.tapToReceive,
-                          style: const TextStyle(
-                            fontSize: 11,
-                            color: AppTheme.muted,
-                          ),
-                        ),
+                      if (owner && !narrow) ...[
+                        const SizedBox(width: 20),
+                        actions,
                       ],
                     ],
                   ),
-                ),
-              ],
-            );
-            final actions = Wrap(
-              spacing: 4,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              alignment: WrapAlignment.end,
-              children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 8,
-                  ),
-                  decoration: BoxDecoration(
-                    color: statusColor.withValues(alpha: 0.07),
-                    borderRadius: BorderRadius.circular(9),
-                  ),
-                  child: Text(
-                    '$qty ${p.stockUnit}',
-                    style: TextStyle(
-                      color: statusColor,
-                      fontWeight: FontWeight.w700,
-                      fontSize: 13,
-                    ),
-                  ),
-                ),
-                if (app.session?.isOwner == true) ...[
-                  IconButton(
-                    icon: const Icon(Icons.local_shipping_outlined, size: 21),
-                    tooltip: s.receive,
-                    onPressed: () => _receiveDelivery(p),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.add_box_outlined, size: 21),
-                    tooltip: s.addStock,
-                    onPressed: () => _addStock(p),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.scale_outlined, size: 21),
-                    tooltip: s.countStock,
-                    onPressed: () => _count(p, qty),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.delete_outline_rounded, size: 21),
-                    tooltip: s.isSi ? 'අපතේ' : 'Waste',
-                    onPressed: () => _waste(p),
-                  ),
-                ],
-              ],
-            );
-            if (constraints.maxWidth < 550) {
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  details,
-                  const SizedBox(height: 12),
-                  Align(alignment: Alignment.centerRight, child: actions),
+                  if (owner && narrow) ...[
+                    const SizedBox(height: 10),
+                    Align(alignment: Alignment.centerRight, child: actions),
+                  ],
                 ],
               );
-            }
-            return Row(
-              children: [
-                Expanded(child: details),
-                const SizedBox(width: 20),
-                actions,
-              ],
-            );
-          },
+            },
+          ),
         ),
       ),
     );

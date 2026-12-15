@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../../app_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/lang_toggle.dart';
+import 'inventory/item_editor.dart';
 import 'owner_catalog_screen.dart';
 import 'owner_home_screen.dart';
 import 'owner_prices_screen.dart';
@@ -50,7 +51,19 @@ class _HomeShellState extends State<HomeShell> {
         const OwnerCatalogScreen(),
       ),
       if (owner)
-        _Tab(s.navStock, Icons.inventory_2_outlined, const StockScreen()),
+        _Tab(
+          s.navStock,
+          Icons.inventory_2_outlined,
+          StockScreen(
+            onAddItem: () async {
+              await editItem(context, stock: true);
+            },
+            onEditItem: (product) async {
+              await editItem(context, existing: product);
+            },
+            onOpenReceive: _openReceive,
+          ),
+        ),
       if (owner)
         _Tab(s.navReports, Icons.bar_chart_rounded, const ReportsScreen()),
       _Tab(s.navSettings, Icons.tune_rounded, const SettingsScreen()),

@@ -19,10 +19,13 @@ class ReceiveDraftLine {
   final int oldBalance;
   final int newBalance;
   final String? barcodeUsed;
+  final bool linkBarcodeOnReceive;
   final String? batchExpiry;
   final bool expiryKnown;
+
   /// Total cost for this line in cents (already resolved per-package vs delivery).
   final int costCents;
+
   /// Whether price was entered per package (for display).
   final bool priceIsPerPackage;
   final int priceEnteredCents;
@@ -38,6 +41,7 @@ class ReceiveDraftLine {
     required this.oldBalance,
     required this.newBalance,
     this.barcodeUsed,
+    this.linkBarcodeOnReceive = false,
     this.batchExpiry,
     this.expiryKnown = false,
     this.costCents = 0,
@@ -69,7 +73,10 @@ class StockService {
     )..where((p) => p.id.equals(map.packId))).getSingleOrNull();
   }
 
-  Future<List<Pack>> packsForProduct(String productId, {bool activeOnly = true}) async {
+  Future<List<Pack>> packsForProduct(
+    String productId, {
+    bool activeOnly = true,
+  }) async {
     final q = db.select(db.packs)..where((p) => p.productId.equals(productId));
     if (activeOnly) q.where((p) => p.isActive.equals(true));
     final rows = await q.get();
@@ -81,6 +88,7 @@ class StockService {
     required Pack pack,
     required int packsEntered,
     String? barcodeUsed,
+    bool linkBarcodeOnReceive = false,
     String? batchExpiry,
     bool expiryKnown = false,
     int? measuredBaseOverride,
@@ -96,23 +104,16 @@ class StockService {
     )..where((p) => p.id.equals(pack.productId))).getSingle();
     final bal = await (db.select(
       db.stockBalances,
-    )..where((b) => b.productId.equals(product.id))).getSingle();
-    final units = unitsPerPackOverride != null && unitsPerPackOverride > 0
-        ? unitsPerPackOverride
-        : pack.unitsPerPack;
-    final effectivePack = Pack(
-      id: pack.id,
-      productId: pack.productId,
-      label: pack.label,
-      labelSi: pack.labelSi,
-      packKind: pack.packKind,
-      unitsPerPack: units,
-      purchaseCostCents: pack.purchaseCostCents,
-      sellingPriceCents: pack.sellingPriceCents,
-      barcode: pack.barcode,
-      isDefaultSell: pack.isDefaultSell,
-      isActive: pack.isActive,
-    );
+    )..where((b) => b.productId.equals(product.id))).getSingleOrNull();
+    final units = unitsPerPackOverride ?? pack.unitsPerPack;
+    if (packsEntered <= 0 ||
+        units <= 0 ||
+        (measuredBaseOverride ?? 1) <= 0 ||
+        priceEnteredCents < 0 ||
+        !product.isActive ||
+        !pack.isActive) {
+      throw const FormatException('Invalid delivery');
+    }
     final base =
         measuredBaseOverride ?? StockMath.packsToBase(packsEntered, units);
     final totalCost = StockMath.deliveryTotalCostCents(
@@ -120,18 +121,18 @@ class StockService {
       priceCents: priceEnteredCents,
       packageCount: packsEntered,
     );
-    final known = expiryKnown ||
-        (batchExpiry != null && batchExpiry.trim().isNotEmpty);
+    final expiry = _parseExpiry(batchExpiry, expiryKnown);
     return ReceiveDraftLine(
-      pack: effectivePack,
+      pack: pack.copyWith(unitsPerPack: units),
       product: product,
       packsEntered: packsEntered,
       baseQty: base,
-      oldBalance: bal.quantity,
-      newBalance: bal.quantity + base,
+      oldBalance: bal?.quantity ?? 0,
+      newBalance: (bal?.quantity ?? 0) + base,
       barcodeUsed: barcodeUsed,
-      batchExpiry: batchExpiry,
-      expiryKnown: known,
+      linkBarcodeOnReceive: linkBarcodeOnReceive,
+      batchExpiry: expiry == null ? null : ColomboTime.businessDate(expiry),
+      expiryKnown: expiry != null,
       costCents: totalCost,
       priceIsPerPackage: priceIsPerPackage,
       priceEnteredCents: priceEnteredCents,
@@ -139,6 +140,17 @@ class StockService {
       deliveryRef: deliveryRef,
       trackUnopenedPacks: trackUnopenedPacks && packsEntered > 0,
     );
+  }
+
+  // DateTime.parse rolls invalid days over into the next month.
+  DateTime? _parseExpiry(String? raw, bool known) {
+    final value = raw?.trim() ?? '';
+    if (!known && value.isEmpty) return null;
+    final date = DateTime.tryParse(value);
+    if (date == null || ColomboTime.businessDate(date) != value) {
+      throw const FormatException('Invalid expiry date');
+    }
+    return date;
   }
 
   /// Confirm delivery: one commit, idempotent if same receipt id reused by caller.
@@ -161,7 +173,9 @@ class StockService {
       )..where((r) => r.id.equals(id))).getSingleOrNull();
       if (existing != null) return;
 
-      await db.into(db.stockReceipts).insert(
+      await db
+          .into(db.stockReceipts)
+          .insert(
             StockReceiptsCompanion.insert(
               id: id,
               shopId: session.shop.id,
@@ -172,30 +186,52 @@ class StockService {
             ),
           );
 
+      final stockItems = {
+        for (final p in await inventory.listStockItems())
+          if (p.shopId == session.shop.id) p.id: p,
+      };
+      final received = <Map<String, Object?>>[];
       for (final line in lines) {
+        final product = stockItems[line.product.id];
+        if (product == null || product.baseUnit != line.product.baseUnit) {
+          throw AuthException(
+            'තොග අයිතමයක් තෝරන්න',
+            'Choose an active stock item',
+          );
+        }
+        final pack = await (db.select(
+          db.packs,
+        )..where((p) => p.id.equals(line.pack.id))).getSingleOrNull();
+        if (line.baseQty <= 0 ||
+            line.packsEntered <= 0 ||
+            line.costCents < 0 ||
+            line.pack.unitsPerPack <= 0 ||
+            pack == null ||
+            !pack.isActive ||
+            pack.productId != product.id) {
+          throw const FormatException('Invalid delivery');
+        }
+        if (line.linkBarcodeOnReceive) {
+          final code = line.barcodeUsed ?? '';
+          if (!BarcodeUtil.looksLikeProductCode(code)) {
+            throw const FormatException('Invalid barcode');
+          }
+          await linkBarcode(session: session, rawCode: code, packId: pack.id);
+        }
         final bal = await (db.select(
           db.stockBalances,
-        )..where((b) => b.productId.equals(line.product.id))).getSingle();
-        if (line.baseQty <= 0 || line.packsEntered <= 0 || !line.product.isActive) {
-          throw FormatException('Invalid delivery');
-        }
-        final product = await (db.select(
-          db.products,
-        )..where((p) => p.id.equals(line.product.id))).getSingle();
-        if (!product.isActive || product.shopId != session.shop.id) {
-          throw StateError('Stock item is inactive');
-        }
+        )..where((b) => b.productId.equals(product.id))).getSingleOrNull();
+        final oldBalance = bal?.quantity ?? 0;
         final lineId = _uuid.v4();
-        DateTime? expiry;
-        if (line.batchExpiry != null && line.batchExpiry!.isNotEmpty) {
-          expiry = DateTime.tryParse(line.batchExpiry!);
-          if (expiry == null) throw FormatException('Invalid expiry date');
-        }
+        final batchId = _uuid.v4();
+        final expiry = _parseExpiry(line.batchExpiry, line.expiryKnown);
         String? supplierId;
         final supplierName = line.supplierName?.trim();
         if (supplierName != null && supplierName.isNotEmpty) {
           supplierId = _uuid.v4();
-          await db.into(db.suppliers).insert(
+          await db
+              .into(db.suppliers)
+              .insert(
                 SuppliersCompanion.insert(
                   id: supplierId,
                   shopId: session.shop.id,
@@ -203,9 +239,11 @@ class StockService {
                 ),
               );
         }
-        await db.into(db.stockBatches).insert(
+        await db
+            .into(db.stockBatches)
+            .insert(
               StockBatchesCompanion.insert(
-                id: _uuid.v4(),
+                id: batchId,
                 shopId: session.shop.id,
                 productId: product.id,
                 purchaseId: Value(id),
@@ -221,20 +259,29 @@ class StockService {
                 purchasedAt: now,
                 receivedAt: Value(now),
                 expiryDate: Value(expiry),
-                expiryKnown: Value(line.expiryKnown),
+                expiryKnown: Value(expiry != null),
                 createdAt: now,
               ),
             );
-        final newBal = bal.quantity + line.baseQty;
-        await (db.update(
-          db.stockBalances,
-        )..where((b) => b.productId.equals(line.product.id))).write(
-          StockBalancesCompanion(
-            quantity: Value(newBal),
-            updatedAt: Value(now),
-          ),
-        );
-        await db.into(db.stockReceiptLines).insert(
+        final newBal = oldBalance + line.baseQty;
+        await db
+            .into(db.stockBalances)
+            .insertOnConflictUpdate(
+              StockBalancesCompanion.insert(
+                productId: product.id,
+                quantity: newBal,
+                updatedAt: now,
+              ),
+            );
+        received.add({
+          'batchId': batchId,
+          'productId': product.id,
+          'baseQty': line.baseQty,
+          'expiry': expiry?.toIso8601String(),
+        });
+        await db
+            .into(db.stockReceiptLines)
+            .insert(
               StockReceiptLinesCompanion.insert(
                 id: lineId,
                 receiptId: id,
@@ -243,13 +290,15 @@ class StockService {
                 packsEntered: Value(line.packsEntered),
                 unitsPerPackSnapshot: Value(line.pack.unitsPerPack),
                 baseQtyAdded: line.baseQty,
-                oldBalance: bal.quantity,
+                oldBalance: oldBalance,
                 newBalance: newBal,
                 batchExpiry: Value(line.batchExpiry),
                 barcodeUsed: Value(line.barcodeUsed),
               ),
             );
-        await db.into(db.stockMovements).insert(
+        await db
+            .into(db.stockMovements)
+            .insert(
               StockMovementsCompanion.insert(
                 id: _uuid.v4(),
                 shopId: session.shop.id,
@@ -269,7 +318,7 @@ class StockService {
         shopId: session.shop.id,
         deviceId: session.device.id,
         eventType: 'stock_receive',
-        payload: {'receiptId': id},
+        payload: {'receiptId': id, 'lines': received},
       );
     });
     return id;
@@ -289,7 +338,9 @@ class StockService {
       throw AuthException('මෙම කේතය දැනටමත් සම්බන්ධයි', 'Code already mapped');
     }
     if (existing != null) return;
-    await db.into(db.barcodeMaps).insert(
+    await db
+        .into(db.barcodeMaps)
+        .insert(
           BarcodeMapsCompanion.insert(
             id: _uuid.v4(),
             shopId: session.shop.id,
@@ -319,7 +370,9 @@ class StockService {
     final id = _uuid.v4();
     final now = ColomboTime.now();
     await db.transaction(() async {
-      await db.into(db.stockCounts).insert(
+      await db
+          .into(db.stockCounts)
+          .insert(
             StockCountsCompanion.insert(
               id: id,
               shopId: session.shop.id,
@@ -335,17 +388,17 @@ class StockService {
           );
       if (applyVariance && variance != 0) {
         // Set balance to measured; adjust newest batch or flat balance.
-        await (db.update(db.stockBalances)
-              ..where((b) => b.productId.equals(productId)))
-            .write(
+        await (db.update(
+          db.stockBalances,
+        )..where((b) => b.productId.equals(productId))).write(
           StockBalancesCompanion(
             quantity: Value(measuredQty),
             updatedAt: Value(now),
           ),
         );
-        final batches = await (db.select(db.stockBatches)
-              ..where((b) => b.productId.equals(productId)))
-            .get();
+        final batches = await (db.select(
+          db.stockBatches,
+        )..where((b) => b.productId.equals(productId))).get();
         if (batches.isNotEmpty) {
           // Scale remaining proportionally, or put difference on latest batch.
           final total = batches.fold<int>(0, (s, b) => s + b.qtyRemaining);
@@ -358,12 +411,15 @@ class StockService {
                   ? (measuredQty - assigned)
                   : ((b.qtyRemaining * measuredQty) ~/ total);
               assigned += share;
-              await (db.update(db.stockBatches)..where((x) => x.id.equals(b.id)))
+              await (db.update(db.stockBatches)
+                    ..where((x) => x.id.equals(b.id)))
                   .write(StockBatchesCompanion(qtyRemaining: Value(share)));
             }
           }
         }
-        await db.into(db.stockMovements).insert(
+        await db
+            .into(db.stockMovements)
+            .insert(
               StockMovementsCompanion.insert(
                 id: _uuid.v4(),
                 shopId: session.shop.id,
@@ -379,7 +435,9 @@ class StockService {
                 createdAt: now,
               ),
             );
-        await db.into(db.stockAdjustments).insert(
+        await db
+            .into(db.stockAdjustments)
+            .insert(
               StockAdjustmentsCompanion.insert(
                 id: _uuid.v4(),
                 shopId: session.shop.id,
@@ -404,7 +462,9 @@ class StockService {
         },
       );
     });
-    return (db.select(db.stockCounts)..where((c) => c.id.equals(id))).getSingle();
+    return (db.select(
+      db.stockCounts,
+    )..where((c) => c.id.equals(id))).getSingle();
   }
 
   Future<void> openPackage({
@@ -435,14 +495,14 @@ class StockService {
     if (qty <= 0) throw FormatException('Quantity must be positive');
     final id = usageId ?? _uuid.v4();
     await db.transaction(() async {
-      final prior = await (db.select(db.stockMovements)
-            ..where(
-              (m) =>
-                  m.refType.equals('usage') &
-                  m.refId.equals(id) &
-                  m.productId.equals(productId),
-            ))
-          .getSingleOrNull();
+      final prior =
+          await (db.select(db.stockMovements)..where(
+                (m) =>
+                    m.refType.equals('usage') &
+                    m.refId.equals(id) &
+                    m.productId.equals(productId),
+              ))
+              .getSingleOrNull();
       if (prior != null) return;
 
       final now = ColomboTime.now();
@@ -458,7 +518,9 @@ class StockService {
         shiftId: shiftId,
         allowExpired: reason == 'expired' || note == 'Expired',
       );
-      await db.into(db.stockAdjustments).insert(
+      await db
+          .into(db.stockAdjustments)
+          .insert(
             StockAdjustmentsCompanion.insert(
               id: id,
               shopId: session.shop.id,
@@ -503,17 +565,20 @@ class StockService {
     }
     if (servings <= 0) throw FormatException('Quantity must be positive');
     final opId = usageId ?? _uuid.v4();
-    final product = await (db.select(db.products)
-          ..where((p) => p.id.equals(sellableProductId)))
-        .getSingle();
+    final product = await (db.select(
+      db.products,
+    )..where((p) => p.id.equals(sellableProductId))).getSingle();
     final recipe = await inventory.resolveRecipe(
       product: product,
-      flavourProductIds:
-          flavourProductId == null ? const [] : [flavourProductId],
+      flavourProductIds: flavourProductId == null
+          ? const []
+          : [flavourProductId],
       allowEmpty: true,
     );
     if (recipe.isEmpty) {
-      throw FormatException('This item has no recipe — pick a stock item instead');
+      throw FormatException(
+        'This item has no recipe — pick a stock item instead',
+      );
     }
 
     // Aggregate repeated ingredients before deducting.
@@ -530,12 +595,11 @@ class StockService {
     }
 
     await db.transaction(() async {
-      final prior = await (db.select(db.stockMovements)
-            ..where(
-              (m) =>
-                  m.refType.equals('recipe_usage') & m.refId.equals(opId),
-            ))
-          .get();
+      final prior =
+          await (db.select(db.stockMovements)..where(
+                (m) => m.refType.equals('recipe_usage') & m.refId.equals(opId),
+              ))
+              .get();
       if (prior.isNotEmpty) return; // idempotent retry
 
       final now = ColomboTime.now();
@@ -554,7 +618,9 @@ class StockService {
           shiftId: shiftId,
           allowExpired: reason == 'expired',
         );
-        await db.into(db.stockAdjustments).insert(
+        await db
+            .into(db.stockAdjustments)
+            .insert(
               StockAdjustmentsCompanion.insert(
                 id: adjId,
                 shopId: session.shop.id,
@@ -578,9 +644,7 @@ class StockService {
           'servings': servings,
           'reason': reason,
           'operatorId': session.user.id,
-          'ingredients': {
-            for (final e in needs.entries) e.key: e.value,
-          },
+          'ingredients': {for (final e in needs.entries) e.key: e.value},
         },
       );
     });
@@ -623,7 +687,9 @@ class StockService {
           updatedAt: Value(now),
         ),
       );
-      await db.into(db.stockBatches).insert(
+      await db
+          .into(db.stockBatches)
+          .insert(
             StockBatchesCompanion.insert(
               id: _uuid.v4(),
               shopId: session.shop.id,
@@ -639,7 +705,9 @@ class StockService {
               createdAt: now,
             ),
           );
-      await db.into(db.juiceBatches).insert(
+      await db
+          .into(db.juiceBatches)
+          .insert(
             JuiceBatchesCompanion.insert(
               id: id,
               shopId: session.shop.id,
@@ -652,7 +720,9 @@ class StockService {
               createdAt: now,
             ),
           );
-      await db.into(db.stockMovements).insert(
+      await db
+          .into(db.stockMovements)
+          .insert(
             StockMovementsCompanion.insert(
               id: _uuid.v4(),
               shopId: session.shop.id,
