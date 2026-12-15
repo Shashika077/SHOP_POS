@@ -37,8 +37,13 @@ if ! docker compose version >/dev/null 2>&1; then
 fi
 
 id -u "$APP_USER" >/dev/null 2>&1 || useradd -m -s /bin/bash "$APP_USER"
+usermod -aG docker "$APP_USER" || true
 mkdir -p /home/shop
 chown -R "$APP_USER:$APP_USER" /home/shop
+
+# Docker socket needs root (or docker group). Use root for compose/pull.
+systemctl enable --now docker
+sleep 1
 
 echo "==> Cloning / updating repo at $APP_ROOT"
 if [[ -d "$APP_ROOT/.git" ]]; then
@@ -51,12 +56,12 @@ fi
 
 cd "$APP_ROOT"
 
-echo "==> Starting Postgres (Docker)"
-sudo -u "$APP_USER" docker compose -f "$APP_ROOT/docker-compose.yml" up -d
+echo "==> Starting Postgres (Docker as root)"
+docker compose -f "$APP_ROOT/docker-compose.yml" up -d
 
 echo "==> Waiting for Postgres"
 for i in $(seq 1 30); do
-  if sudo -u "$APP_USER" docker exec cools_spot_db pg_isready -U cools -d cools_spot >/dev/null 2>&1; then
+  if docker exec cools_spot_db pg_isready -U cools -d cools_spot >/dev/null 2>&1; then
     break
   fi
   sleep 2
